@@ -184,12 +184,17 @@ pub(super) fn render(
         cr.set_font_size((13. * (screen.0 - 32.) / (width - 24.)).max(8.));
         width = cr.text_extents(&view.status)?.x_advance() + 24.;
     }
-    let status = [screen.1 - 44., 12.].map(|y| Bounds {
-        x: ((screen.0 - width) / 2.).round(),
-        y,
-        w: width,
-        h: 32.,
-    });
+    // On a 720p 9x9 grid the first and last rows cover both usual locations.
+    // Prefer an edge, then use a clear band between adjacent rows.
+    let mut status = (0..=size.1.saturating_sub(44) / 2)
+        .step_by(4)
+        .flat_map(|d| [screen.1 - 44. - f64::from(d), 12. + f64::from(d)])
+        .map(|y| Bounds {
+            x: ((screen.0 - width) / 2.).round(),
+            y,
+            w: width,
+            h: 32.,
+        });
     if let Some(r) = view.cursor {
         chips.push(Bounds {
             x: r.x.into(),
@@ -208,10 +213,7 @@ pub(super) fn render(
             h: 22.,
         });
     }
-    if let Some(b) = status
-        .into_iter()
-        .find(|b| !chips.iter().any(|chip| chip.intersects(*b)))
-    {
+    if let Some(b) = status.find(|b| !chips.iter().any(|chip| chip.intersects(*b))) {
         b.path(&cr);
         cr.set_source_rgba(0.04, 0.08, 0.13, 0.95);
         cr.fill_preserve()?;
@@ -264,6 +266,26 @@ fn draw_region(cr: &Context, rect: Rect, view: &View) -> Result<()> {
 mod tests {
     use super::*;
     use crate::session::Badge;
+
+    #[test]
+    fn grid_displays_status_even_when_first_and_last_rows_occupy_the_edges() {
+        use crate::session::{Mode, Session};
+        let session = Session::new(Mode::Grid, 1280, 720, vec![], "asdfghjkl", false).unwrap();
+        let mut view = session.view();
+        let mut layout = Layout::default();
+        let preview = render((1280, 720), 1, &view, &mut layout).unwrap();
+        view.status = "PREVIEW    Confirm selection".into();
+        let confirmed = render((1280, 720), 1, &view, &mut layout).unwrap();
+        preview
+            .with_data(|p| {
+                confirmed
+                    .with_data(|q| {
+                        assert!(p != q, "action status was entirely hidden by grid labels");
+                    })
+                    .unwrap()
+            })
+            .unwrap();
+    }
 
     #[test]
     fn vim_cursor_and_selection_leave_the_rest_transparent() {

@@ -1,3 +1,29 @@
+# Keydex 2.0.0
+
+2026-12-12 · Linux Wayland · Stable
+
+Keydex 2.0.0 brings keyboard navigation, fine pointer control and opt-in Vim editing to Hyprland and Sway.
+
+## Try it
+
+- Press **Super + I** with the [example bindings](https://github.com/command-z-z/keydex/blob/v2.0.0/examples/hyprland.lua) and type a label. Use **Super + .** to adjust with the arrow keys before clicking.
+- Try `keydex grid --no-subgrid --dry-run` and type `a a` to print the center of the first cell without clicking. Use `keydex hints --alternate-hands` for QWERTY labels that alternate hands.
+- Search for `sz` to find 设置. Chinese OCR now targets matching characters within a longer label. Single boxes containing several characters use estimated widths.
+- Configure a different layout at each depth of the recursive grid. All 16 example shortcuts and the default 3×3 layout are unchanged from RC1.
+
+## Reliability and upgrades
+
+- Vim editing checks the focused field and selection again before sending text. Editing stays off by default. Avoid changing focus while typing is in progress.
+- The daemon can process cancellation while other clients are still sending requests. It also cleans up helpers left behind by crashed workers.
+- Run `keydex config init` on a fresh installation. It will never overwrite an existing file. Configurations must be regular files owned by you, at most 1 MiB, without group or other write access.
+- On upgrade, run `keydex config check` and restart the user service if enabled with `systemctl --user restart keydex.service`.
+
+[Installation and shortcuts](https://github.com/command-z-z/keydex/blob/v2.0.0/README.md) · [中文说明](https://github.com/command-z-z/keydex/blob/v2.0.0/README.zh-CN.md) · [Arch Linux AUR](https://aur.archlinux.org/packages/keydex-wayland-bin)
+
+## 中文摘要
+
+正式版新增双手交替标签、两键选格和逐层递归网格。中文 OCR 搜索会尽量定位匹配的字。修复了同一窗口切换输入框时可能误写、后台请求阻塞及异常退出后识别进程残留的问题。升级后原有快捷键仍然可用，运行 `keydex config check` 检查配置，已启用常驻服务的用户请重启服务。
+
 # Keydex 2.0.0-rc.1
 
 2026-12-12 · Linux Wayland 候选版本

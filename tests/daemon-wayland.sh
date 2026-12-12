@@ -7,7 +7,7 @@ cd "$(dirname "$0")/.."
 exe="$(realpath "${1:-target/debug/keydex}")"
 test -x "$exe"
 runtime="$(mktemp -d)"
-trap 'rm -r --one-file-system -- "$runtime"' EXIT
+trap 'rm -rf --one-file-system -- "$runtime"' EXIT
 export XDG_RUNTIME_DIR="$runtime" HOME="$runtime" XDG_CONFIG_HOME="$runtime/config" XDG_CACHE_HOME="$runtime/cache"
 export WLR_BACKENDS=headless WLR_HEADLESS_OUTPUTS=2 WLR_RENDERER=pixman WLR_LIBINPUT_NO_DEVICES=1
 export XDG_CURRENT_DESKTOP=sway GDK_BACKEND=wayland GTK_A11Y=none GSK_RENDERER=cairo GIO_USE_VFS=local
@@ -23,7 +23,7 @@ sed '/<standard_session_servicedirs \/>/d' /usr/share/dbus-1/session.conf > "$ru
 timeout 30s dbus-run-session --config-file="$runtime/bus.conf" -- bash -seu -- "$exe" <<'ISOLATED'
 sway -c "$XDG_RUNTIME_DIR/sway.conf" 2>"$XDG_RUNTIME_DIR/sway.log" &
 compositor=$!
-trap 'kill "$compositor" 2>/dev/null || true' EXIT
+trap 'kill "$compositor" 2>/dev/null || true; wait "$compositor" 2>/dev/null || true' EXIT
 for i in {1..50}; do
     WAYLAND_DISPLAY=$(find "$XDG_RUNTIME_DIR" -type s -name 'wayland-*' -print -quit)
     SWAYSOCK=$(find "$XDG_RUNTIME_DIR" -type s -name 'sway-ipc*.sock' -print -quit)
@@ -35,17 +35,20 @@ export WAYLAND_DISPLAY SWAYSOCK
 # Keep a keyboard available while individual wtype senders come and go.
 wtype -s 25000 &
 keyboard=$!
-trap 'kill "$keyboard" "$compositor" 2>/dev/null || true' EXIT
+trap 'kill "$keyboard" "$compositor" 2>/dev/null || true; wait "$compositor" 2>/dev/null || true' EXIT
 mkdir -p "$XDG_CONFIG_HOME/keydex"
 cat > "$XDG_CONFIG_HOME/keydex/config.toml" <<'TOML'
+[modes.launch]
+x = ["python3", "-c", "import time,pathlib; time.sleep(.25); (pathlib.Path.home()/'launched').touch()"]
 [macros]
 continue_scroll = [["scroll"], ["monitor", "--dump"]]
 TOML
 "$1" daemon &
 daemon=$!
-trap 'kill "$daemon" "$keyboard" "$compositor" 2>/dev/null || true' EXIT
+trap 'kill "$daemon" "$keyboard" "$compositor" 2>/dev/null || true; wait "$compositor" 2>/dev/null || true' EXIT
 python3 - "$1" <<'PY'
 import json
+from pathlib import Path
 import subprocess
 import sys
 import time
@@ -98,6 +101,15 @@ for args in [("grid",), ("scroll",), ("bisect",), ("grid","--action","drag"), ("
     assert keydex("status")["mode"] == args[0]
 assert keydex("toggle", "grid", "--dry-run")["mode"] is None
 wait_for(None)
+# Cleaning up failed process groups must leave successful launches alive.
+keydex("toggle", "mode", "launch")
+wait_for("mode")
+type_key("x")
+wait_for(None)
+limit = time.monotonic() + 2
+while not (Path.home() / "launched").exists():
+    assert time.monotonic() < limit, "a successful launch was killed with its worker"
+    time.sleep(.02)
 print("Macro Enter advances, Escape aborts, toggles replace live modes and concurrent queries leave focus intact.")
 PY
 "$1" stop

@@ -40,6 +40,7 @@ unsafe extern "C" {
     fn atspi_accessible_get_child_at_index(obj: Ptr, index: i32, error: *mut Ptr) -> Ptr;
     fn atspi_accessible_get_name(obj: Ptr, error: *mut Ptr) -> *mut std::ffi::c_char;
     fn atspi_accessible_get_role(obj: Ptr, error: *mut Ptr) -> u32;
+    fn atspi_accessible_clear_cache_single(obj: Ptr);
     fn atspi_accessible_get_state_set(obj: Ptr) -> Ptr;
     fn atspi_state_set_contains(states: Ptr, state: u32) -> i32;
     fn atspi_accessible_get_text_iface(obj: Ptr) -> Ptr;
@@ -148,6 +149,12 @@ impl Node {
     pub fn role(&self) -> u32 {
         // SAFETY: self owns an AtspiAccessible.
         unsafe { atspi_accessible_get_role(self.ptr(), null_mut()) }
+    }
+
+    pub fn refresh(&self) {
+        // SAFETY: this object owns a live AtspiAccessible reference. The
+        // synchronous scanner does not pump focus-change events itself.
+        unsafe { atspi_accessible_clear_cache_single(self.ptr()) }
     }
 
     pub fn states(&self) -> Option<States> {

@@ -5,7 +5,11 @@ use anyhow::{Context, Result, ensure};
 use clap::{ArgMatches, parser::ValueSource};
 use serde::Deserialize;
 use std::{
-    collections::BTreeMap, fs::File, io::Read, os::unix::fs::MetadataExt, path::Path,
+    collections::BTreeMap,
+    fs::File,
+    io::Read,
+    os::unix::fs::{MetadataExt, OpenOptionsExt},
+    path::Path,
     sync::OnceLock,
 };
 
@@ -36,6 +40,7 @@ struct Theme {
 }
 
 pub struct Style {
+    pub alternate_hands: bool,
     pub grid: crate::session::GridKeys,
     pub step_px: u8,
     pub accelerate: bool,
@@ -52,6 +57,7 @@ impl Default for Style {
     fn default() -> Self {
         Self {
             grid: Default::default(),
+            alternate_hands: false,
             step_px: 1,
             accelerate: true,
             precise: false,
@@ -73,6 +79,7 @@ pub fn style() -> &'static Style {
 #[derive(Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 struct Hints {
+    alternate_hands: Option<bool>,
     capture_scope: Option<CaptureScope>,
     min_confidence: Option<u8>,
     alphabet: Option<String>,
@@ -105,6 +112,7 @@ struct Scroll {
 #[derive(Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 struct Grid {
+    subgrid: Option<bool>,
     row_keys: Option<String>,
     column_keys: Option<String>,
     subgrid_keys: Option<String>,
@@ -113,6 +121,7 @@ struct Grid {
 #[derive(Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 struct RecursiveGrid {
+    levels: Option<Vec<Vec<String>>>,
     keys: Option<String>,
 }
 
@@ -130,6 +139,15 @@ struct Settings {
 
 impl Settings {
     fn grid_settings(&self, grid: &mut crate::session::GridKeys) {
+        if let Some(subgrid) = self.grid.subgrid {
+            grid.subgrid = subgrid;
+        }
+        if let Some(levels) = &self.recursive_grid.levels {
+            grid.levels.clone_from(levels);
+        } else if self.recursive_grid.keys.is_some() {
+            // An app may return to a fixed 3x3 layout over global levels.
+            grid.levels.clear();
+        }
         for (src, dest) in [
             (&self.grid.row_keys, &mut grid.row_keys),
             (&self.grid.column_keys, &mut grid.column_keys),
@@ -144,6 +162,16 @@ impl Settings {
 
     fn check(&self) -> Result<()> {
         let mut grid = crate::session::GridKeys::default();
+        if let Some(levels) = &self.recursive_grid.levels {
+            ensure!(
+                !levels.is_empty(),
+                "recursive_grid.levels must not be empty"
+            );
+            ensure!(
+                self.recursive_grid.keys.is_none(),
+                "choose recursive_grid.keys or recursive_grid.levels"
+            );
+        }
         self.grid_settings(&mut grid);
         grid.check()?;
         if let Some(step) = self.pointer.step_px {
@@ -219,6 +247,11 @@ impl Settings {
         }
         if cli.mode == CommandName::Hints {
             let h = self.hints;
+            if !explicit("alternate_hands")
+                && let Some(v) = h.alternate_hands
+            {
+                cli.alternate_hands = v;
+            }
             if !explicit("strategy")
                 && cli.targets.is_none()
                 && let Some(s) = h.strategy
@@ -324,33 +357,84 @@ impl Config {
         }
         let global: Settings = toml::Value::Table(table).try_into()?;
         global.check()?;
+        for (name, hints) in std::iter::once(("global", &global.hints))
+            .chain(apps.iter().map(|(id, app)| (id.as_str(), &app.hints)))
+        {
+            if hints.alternate_hands.or(global.hints.alternate_hands) == Some(true)
+                && let Some(alphabet) = hints.alphabet.as_ref().or(global.hints.alphabet.as_ref())
+            {
+                crate::session::alternating::check(alphabet)
+                    .with_context(|| format!("invalid hint alphabet for {name}"))?;
+            }
+        }
         Ok(Self { global, apps })
     }
     fn load(path: &Path) -> Result<Self> {
-        let mut input = File::open(path)?;
-        let meta = input.metadata()?;
-        ensure!(
-            meta.is_file()
-                && meta.uid() == rustix::process::geteuid().as_raw()
-                && meta.mode() & 0o022 == 0,
-            "config must be a regular file you own without group or other write access"
-        );
-        let mut text = String::new();
-        input.read_to_string(&mut text)?;
-        Self::parse(&text)
+        Self::parse(&read_config(path)?)
     }
 }
+
+// A binding can launch programs. Validate the same open descriptor we read,
+// and never wait for a writer when a config path names a FIFO.
+pub(crate) fn read_config(path: &Path) -> Result<String> {
+    const LIMIT: u64 = 1024 * 1024;
+    let input = File::options()
+        .read(true)
+        .custom_flags(rustix::fs::OFlags::NONBLOCK.bits() as i32)
+        .open(path)
+        .with_context(|| format!("open {}", path.display()))?;
+    let meta = input.metadata()?;
+    ensure!(
+        meta.is_file()
+            && meta.uid() == rustix::process::geteuid().as_raw()
+            && meta.mode() & 0o022 == 0,
+        "{} must be a regular file you own without group or other write access",
+        path.display()
+    );
+    // Bound the read itself, even if the file grows after the metadata check.
+    let mut text = String::new();
+    input.take(LIMIT + 1).read_to_string(&mut text)?;
+    ensure!(
+        text.len() as u64 <= LIMIT,
+        "{} exceeds the 1 MiB config limit",
+        path.display()
+    );
+    Ok(text)
+}
+
+/// Create the same template for source, archive and distro installations.
+/// create_new also refuses a dangling symlink and concurrent initializations.
+pub fn init(path: &Path) -> Result<()> {
+    use std::{fs, io::Write};
+    if let Some(dir) = path.parent() {
+        fs::create_dir_all(dir)?;
+    }
+    let mut output = File::options()
+        .create_new(true)
+        .write(true)
+        .mode(0o600)
+        .open(path)
+        .with_context(|| {
+            format!(
+                "cannot create {} (existing files are never overwritten)",
+                path.display()
+            )
+        })?;
+    output.write_all(include_bytes!("../examples/keydex.toml"))?;
+    Ok(())
+}
+
 pub fn validate(path: &Path) -> Result<()> {
     Config::load(path)
         .with_context(|| format!("invalid config {}", path.display()))
         .map(drop)
 }
 pub fn apply(cli: &mut Cli, args: &ArgMatches, path: &Path) -> Result<()> {
-    if cli.config.is_none() && !path.try_exists()? {
-        return Ok(());
-    }
-    let mut config =
-        Config::load(path).with_context(|| format!("load config {}", path.display()))?;
+    let mut config = if cli.config.is_none() && !path.try_exists()? {
+        Config::default()
+    } else {
+        Config::load(path).with_context(|| format!("load config {}", path.display()))?
+    };
     let mut style = Style::default();
     config.global.apply(cli, args, &mut style);
     if !config.apps.is_empty()
@@ -358,6 +442,10 @@ pub fn apply(cli: &mut Cli, args: &ArgMatches, path: &Path) -> Result<()> {
         && let Some(app) = config.apps.remove(&id)
     {
         app.apply(cli, args, &mut style);
+    }
+    style.alternate_hands = cli.alternate_hands;
+    if cli.no_subgrid {
+        style.grid.subgrid = false;
     }
     let _ = STYLE.set(style);
     Ok(())

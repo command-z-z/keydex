@@ -1,4 +1,4 @@
-# Keydex 2.0.0-rc.1 移植与验证
+# Keydex 2.0.0 移植与验证
 
 Keydex 以 [Neru 7e4ad347a](https://github.com/y3owk1n/neru/tree/7e4ad347a92d4d03b67461b8969f0da54a19c4ec) 的 Linux 桌面导航为起点。上游版权与 MIT 许可保留在 [LICENSE-NERU](../LICENSE-NERU)。使用方法见 [中文使用指南](../README.zh-CN.md)，版本变化见[更新记录](../CHANGELOG.md)。
 
@@ -6,9 +6,9 @@ Keydex 以 [Neru 7e4ad347a](https://github.com/y3owk1n/neru/tree/7e4ad347a92d4d0
 
 **和 Go 原版逐项比对的部分**只有标签生成与二分定位。`tests/fixtures/neru.txt` 保存 44 组标签和 14 条二分按键序列。Rust 单元测试重放这些输入，检查顺序与最终坐标。其他功能主要用 Rust 测试和隔离桌面上的应用行为验证。
 
-| 部分 | Keydex 2.0.0-rc.1 的行为与边界 |
+| 部分 | Keydex 2.0.0 的行为与边界 |
 | --- | --- |
-| 标签、网格与二分 | 支持普通和反向标签、前缀筛选、二分和四分、回退与重置。标签使用 ASCII 字母，未移植双手交替算法。普通网格默认 9 × 9，行列键和尺寸可改，再做一次 3 × 3 细分。递归网格可多次细分，九宫格键位可改 |
+| 标签、网格与二分 | 支持普通和反向标签、前缀筛选、二分和四分、回退与重置。标签使用 ASCII 字母，可选按 QWERTY 键位交替使用双手。普通网格默认 9 × 9，行列键和尺寸可改，可跳过 3 × 3 细分。递归网格支持逐层布局 |
 | 控件与搜索 | 对检测到的全部可见候选做文字、拼音和首字母检索，再按相关度限量显示。AT-SPI 提供控件名称和角色。`segment` 在同一张截图内组合 OCR 词框与轮廓，无法判断图标能否点击。多音字、无名称控件和自绘界面可能误匹配或漏检 |
 | 显示器与坐标 | 通过 Hyprland 或 Sway 读取显示器布局，处理缩放、旋转和负坐标。普通导航覆盖当前输出，显示器选择会给所有输出加标签。导入和导出使用全局逻辑坐标 |
 | [鼠标与滚动](pointer.md) | 通过 layer-shell 抓取覆盖层输入，使用虚拟指针发送点击、拖动、框选及滚轮事件。可在确认前用方向键微调、吸附到候选中心。组合点击需要虚拟键盘协议。Sway 上单点移动直接定位，平滑拖动在两种桌面均可用 |
@@ -27,17 +27,18 @@ cargo fmt --check
 cargo clippy --locked --all-targets -- -D warnings
 cargo test --locked
 cargo build --release --locked
+tests/config-files.sh target/release/keydex
 tests/daemon-smoke.sh target/release/keydex
 python3 tests/readme.py
 python3 tests/detection.py target/release/keydex
 python3 tests/perf.py target/release/keydex
 ./scripts/package.sh
-tests/install-smoke.sh "dist/keydex-2.0.0-rc.1-linux-$(uname -m).tar.gz"
+tests/install-smoke.sh "dist/keydex-2.0.0-linux-$(uname -m).tar.gz"
 ```
 
 服务测试检查 IPC、宏、事件命令、重载和子进程清理。`detection.py` 用合成画面与模拟 OCR 数据验证相邻按钮、窗口坐标、角色筛选和混合识别。`perf.py` 检查 50 至 5,000 个外部目标的命中数和标签上限，测量包含进程启动的 CLI 耗时。详见[基准结果和复测步骤](performance.md)。
 
-打包脚本在 `dist/` 生成本机架构的二进制包、源码包及 SHA-256 清单。安装测试在临时 HOME 中验证安装、保留用户配置、升级与程序回退。
+打包脚本在 `dist/` 生成本机架构的二进制包、源码包及 SHA-256 清单。安装测试在临时 HOME 中验证安装、保留用户配置、升级与程序回退。Arch Linux 下运行 `tests/aur-smoke.sh` 检查配方生成和篡改检测，发布步骤见[发布指南](release.md)。
 
 ### 隔离桌面测试
 

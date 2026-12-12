@@ -14,8 +14,9 @@ use signal_hook::{
     low_level::pipe,
 };
 use std::{
+    collections::VecDeque,
     fs::{self, DirBuilder, File},
-    io::{self, BufRead, BufReader, Read, Write},
+    io::{self, Read, Write},
     os::fd::AsRawFd,
     os::unix::{
         fs::{DirBuilderExt, FileTypeExt, MetadataExt, PermissionsExt},
@@ -23,7 +24,7 @@ use std::{
     },
     path::{Path, PathBuf},
     rc::Rc,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 struct Endpoint {
@@ -105,18 +106,11 @@ struct Snapshot {
 impl Snapshot {
     fn load() -> Result<Self> {
         let path = crate::actions::config_path()?;
-        let mut text = String::new();
-        if path.try_exists()? {
-            let mut input = File::open(&path)?;
-            let meta = input.metadata()?;
-            ensure!(
-                meta.is_file()
-                    && meta.uid() == rustix::process::geteuid().as_raw()
-                    && meta.mode() & 0o022 == 0,
-                "config must be a regular file you own without group or other write access"
-            );
-            input.read_to_string(&mut text)?;
-        }
+        let text = if path.try_exists()? {
+            crate::config::read_config(&path)?
+        } else {
+            String::new()
+        };
         let mut config = File::from(memfd_create(
             "keydex-config",
             MemfdFlags::CLOEXEC | MemfdFlags::ALLOW_SEALING,
@@ -138,6 +132,50 @@ impl Snapshot {
 }
 
 const MAX_QUERIES: usize = 4;
+const MAX_PARTIAL: usize = 32;
+
+// Never block cancellation, child cleanup or hook deadlines waiting for the
+// rest of an IPC line. The deadline covers the whole request, including
+// clients that periodically send a single byte.
+struct Incoming {
+    stream: UnixStream,
+    bytes: Vec<u8>,
+    deadline: Instant,
+}
+
+impl Incoming {
+    fn new(stream: UnixStream) -> Result<Self> {
+        same_user(&stream)?;
+        stream.set_nonblocking(true)?;
+        Ok(Self {
+            stream,
+            bytes: Vec::new(),
+            deadline: Instant::now() + Duration::from_secs(2),
+        })
+    }
+
+    fn read(&mut self) -> Result<Option<Request>> {
+        let mut buf = [0; 8192];
+        loop {
+            ensure!(Instant::now() < self.deadline, "IPC request timed out");
+            let n = match self.stream.read(&mut buf) {
+                Ok(0) => bail!("incomplete request"),
+                Ok(n) => n,
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => return Ok(None),
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(e.into()),
+            };
+            let newline = buf[..n].iter().position(|b| *b == b'\n');
+            let len = newline.unwrap_or(n);
+            ensure!(self.bytes.len() + len < MAX_REQUEST, "oversized request");
+            self.bytes.extend_from_slice(&buf[..len]);
+            if newline.is_some() {
+                let args: Vec<String> = serde_json::from_slice(&self.bytes)?;
+                return Request::parse(&args).map(Some);
+            }
+        }
+    }
+}
 
 struct Job {
     steps: Vec<Step>,
@@ -367,18 +405,11 @@ impl Server {
         Ok(())
     }
 
-    fn accept(&mut self, stream: &mut UnixStream) -> Result<bool> {
-        same_user(stream)?;
-        stream.set_read_timeout(Some(Duration::from_millis(300)))?;
+    fn dispatch(&mut self, stream: &mut UnixStream, request: Request) -> Result<bool> {
+        stream.set_nonblocking(false)?;
         stream.set_write_timeout(Some(Duration::from_secs(1)))?;
-        let mut raw = Vec::new();
-        BufReader::new(&*stream)
-            .take(MAX_REQUEST as u64)
-            .read_until(b'\n', &mut raw)?;
-        ensure!(raw.last() == Some(&b'\n'), "invalid or oversized request");
-        let args: Vec<String> = serde_json::from_slice(&raw)?;
         let cancelled = || Reply::Error("mode cancelled".into());
-        match Request::parse(&args)? {
+        match request {
             Request::Status => send(stream, &Reply::Event(self.status("status", self.active())))?,
             Request::Watch(filter) => {
                 self.watchers.retain(|(s, _)| !disconnected(s));
@@ -456,7 +487,8 @@ pub(super) fn serve() -> Result<()> {
     let (mut wake, child_exit) = UnixStream::pair()?;
     pipe::register(SIGCHLD, child_exit)?;
     let endpoint = Endpoint::bind()?;
-    let stopper = loop {
+    let mut pending: VecDeque<Incoming> = VecDeque::new();
+    let stopper = 'serve: loop {
         let mut fds = vec![
             PollFd::new(&exit, PollFlags::IN),
             PollFd::new(&wake, PollFlags::IN),
@@ -465,7 +497,20 @@ pub(super) fn serve() -> Result<()> {
         for client in server.jobs.iter().filter_map(|j| j.client.as_ref()) {
             fds.push(PollFd::new(client, PollFlags::IN));
         }
-        let timeout = server.hooks.tick().map(TryInto::try_into).transpose()?;
+        for client in &pending {
+            fds.push(PollFd::new(&client.stream, PollFlags::IN));
+        }
+        let expiry = pending
+            .front()
+            .map(|p| p.deadline.saturating_duration_since(Instant::now()));
+        let timeout = server
+            .hooks
+            .tick()
+            .into_iter()
+            .chain(expiry)
+            .min()
+            .map(TryInto::try_into)
+            .transpose()?;
         match poll(&mut fds, timeout.as_ref()) {
             Ok(_) => {}
             Err(rustix::io::Errno::INTR) => continue,
@@ -480,12 +525,34 @@ pub(super) fn serve() -> Result<()> {
         }
         server.next();
         if incoming {
-            let (mut client, _) = endpoint.socket.accept()?;
-            match server.accept(&mut client) {
-                Ok(true) => break Some(client),
+            let (stream, _) = endpoint.socket.accept()?;
+            if let Ok(client) = Incoming::new(stream) {
+                pending.push_back(client);
+            }
+        }
+        // Keep partial frames in arrival order so the first deadline is the
+        // earliest. A complete request needs no slot even if the queue is full.
+        for mut client in std::mem::take(&mut pending) {
+            let result = match client.read() {
+                // The listener may become readable just before the sender
+                // writes its first byte. Keep one empty accept slot so an
+                // immediate cancel can still arrive with 32 partial frames.
+                Ok(None)
+                    if pending.len() < MAX_PARTIAL
+                        || (pending.len() == MAX_PARTIAL && client.bytes.is_empty()) =>
+                {
+                    pending.push_back(client);
+                    continue;
+                }
+                Ok(None) => Err(anyhow::anyhow!("too many incomplete requests")),
+                Ok(Some(request)) => server.dispatch(&mut client.stream, request),
+                Err(e) => Err(e),
+            };
+            match result {
+                Ok(true) => break 'serve Some(client.stream),
                 Ok(false) => {}
                 Err(e) => {
-                    let _ = send(&mut client, &Reply::Error(format!("{e:#}")));
+                    let _ = send(&mut client.stream, &Reply::Error(format!("{e:#}")));
                 }
             }
         }

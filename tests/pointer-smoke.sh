@@ -17,7 +17,7 @@ sed 's|<standard_session_servicedirs />||' /usr/share/dbus-1/session.conf > "$ru
 timeout 30s dbus-run-session --config-file="$runtime/bus.conf" -- bash -seu -- "$exe" <<'ISOLATED'
 sway -c "$XDG_RUNTIME_DIR/sway.conf" 2>"$XDG_RUNTIME_DIR/sway.log" &
 compositor=$!
-trap 'kill "$compositor" 2>/dev/null || true' EXIT
+trap 'kill "$compositor" 2>/dev/null || true; wait "$compositor" 2>/dev/null || true' EXIT
 for i in {1..50}; do
     socket=$(find "$XDG_RUNTIME_DIR" -type s -name 'wayland-*' -print -quit)
     [[ -n "$socket" ]] && break
@@ -29,7 +29,7 @@ export SWAYSOCK="$(find "$XDG_RUNTIME_DIR" -type s -name 'sway-ipc*.sock' -print
 [[ -S "$WAYLAND_DISPLAY" && -S "$SWAYSOCK" ]]
 wtype -s 25000 &
 keyboard=$!
-trap 'kill "$keyboard" "$compositor" 2>/dev/null || true' EXIT
+trap 'kill "$keyboard" "$compositor" 2>/dev/null || true; wait "$compositor" 2>/dev/null || true' EXIT
 python3 - "$1" <<'PY'
 import json
 import subprocess

@@ -3,7 +3,9 @@
 use crate::{pointer::Action, session::Key};
 use anyhow::{Context, Result, bail, ensure};
 use serde::Deserialize;
-use std::{collections::BTreeMap, fs::File, io::Read, os::unix::fs::MetadataExt, path::Path};
+#[cfg(test)]
+use std::fs::File;
+use std::{collections::BTreeMap, path::Path};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Outcome {
@@ -89,19 +91,7 @@ impl Commands {
     }
 
     pub fn custom(name: &str, config: &Path) -> Result<Self> {
-        // A binding can run a program. Check the open file itself so a path
-        // replacement cannot substitute another file between check and read.
-        let mut file = File::open(config).with_context(|| format!("open {}", config.display()))?;
-        let meta = file.metadata()?;
-        ensure!(
-            meta.is_file()
-                && meta.uid() == rustix::process::geteuid().as_raw()
-                && meta.mode() & 0o022 == 0,
-            "{} must be a regular file you own, without group or other write access",
-            config.display()
-        );
-        let mut text = String::new();
-        file.read_to_string(&mut text)?;
+        let text = crate::config::read_config(config)?;
         Self::parse(name, &text).with_context(|| format!("in {}", config.display()))
     }
 

@@ -364,6 +364,7 @@ fn configurable_grid_keys_set_dimensions_and_distinct_subgrids() {
         column_keys: "ert".into(),
         subgrid_keys: "qweasdzxc".into(),
         recursive_keys: "zxcvbnmas".into(),
+        ..GridKeys::default()
     };
     s.grid_keys.check().unwrap();
     let view = s.view();
@@ -463,4 +464,73 @@ fn search_prefers_literal_exact_matches_and_retains_a_manual_selection() {
     assert_eq!(s.view().cursor, Some(target(3, "").rect));
     s.on_key(Key::Letter('c'));
     assert_eq!(s.view().cursor, Some(target(2, "").rect));
+}
+
+#[test]
+fn han_search_uses_the_same_fragment_for_cursor_enter_and_snap_after_resize() {
+    let mut item = target(1, "系统设置");
+    item.role = "text".into();
+    item.rect = Rect {
+        x: 20,
+        y: 40,
+        w: 80,
+        h: 20,
+    };
+    let full = item.rect;
+    let mut s = hints_session(vec![item], KEYS, false);
+    s.set_ocr_glyphs(
+        vec![(
+            full,
+            vec![
+                Rect {
+                    x: 20,
+                    y: 40,
+                    w: 25,
+                    h: 20,
+                },
+                Rect {
+                    x: 45,
+                    y: 40,
+                    w: 25,
+                    h: 20,
+                },
+                Rect {
+                    x: 70,
+                    y: 42,
+                    w: 13,
+                    h: 18,
+                },
+                Rect {
+                    x: 83,
+                    y: 42,
+                    w: 17,
+                    h: 18,
+                },
+            ],
+        )],
+        None,
+    );
+    for key in [Key::Symbol('/'), Key::Letter('s'), Key::Letter('z')] {
+        assert_eq!(s.on_key(key), Outcome::Continue);
+    }
+    let found = Rect {
+        x: 70,
+        y: 42,
+        w: 30,
+        h: 18,
+    };
+    assert_eq!(s.view().cursor, Some(found));
+    assert_eq!(s.view().badges[0].rect, found);
+    assert_eq!(s.snap(Point { x: 0, y: 0 }), Some(found.center()));
+    assert_eq!(s.on_key(Key::Enter), Outcome::Select(found.center()));
+    s.resize(1600, 1200);
+    assert_eq!(
+        s.on_key(Key::Enter),
+        Outcome::Select(Point { x: 170, y: 102 })
+    );
+    s.on_key(Key::Escape);
+    assert_eq!(
+        s.on_key(Key::Letter('a')),
+        Outcome::Select(Point { x: 120, y: 100 })
+    );
 }

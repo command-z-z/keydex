@@ -4,7 +4,7 @@
 
 **用键盘点击按钮、拖动窗口内容、选取屏幕文字。**
 
-[![Release candidate](https://img.shields.io/badge/release-v2.0.0--rc.1-23516d?style=flat-square)](https://github.com/command-z-z/keydex/releases/tag/v2.0.0-rc.1)
+[![Stable release](https://img.shields.io/badge/release-v2.0.0-23516d?style=flat-square)](https://github.com/command-z-z/keydex/releases/tag/v2.0.0)
 [![Arch Linux](https://img.shields.io/badge/AUR-keydex--wayland--bin-1793d1?style=flat-square)](https://aur.archlinux.org/packages/keydex-wayland-bin)
 [![License](https://img.shields.io/badge/license-MIT-237759?style=flat-square)](LICENSE)
 
@@ -32,7 +32,7 @@ Keydex 是用 Rust 写的 Wayland 键盘导航工具，支持 **Hyprland 和 Swa
 
 ## 安装
 
-当前发布的是 **v2.0.0-rc.1 候选版**。预编译包面向 Linux x86_64，需 glibc 2.39 或更新版本。桌面需提供 `hyprctl` 或 `swaymsg`、layer-shell 和虚拟指针协议。
+当前稳定版为 **[v2.0.0](CHANGELOG.md)**。预编译包面向 Linux x86_64，需 glibc 2.39 或更新版本。桌面需提供 `hyprctl` 或 `swaymsg`、layer-shell 和虚拟指针协议。
 
 ### Arch Linux · AUR
 
@@ -50,25 +50,25 @@ cd keydex-wayland-bin &&
 makepkg -si
 ```
 
-AUR 将程序安装到 `/usr/bin/keydex`。需要阅读模式或中英文识别示例时，运行下面的命令，已有配置会保留。
+AUR 将程序安装到 `/usr/bin/keydex`。首次安装可用 `keydex config init` 生成带阅读模式和中英文识别设置的配置。已有配置时跳过第一条命令，程序会拒绝覆盖。
 
 ```sh
-cfg="${XDG_CONFIG_HOME:-$HOME/.config}/keydex/config.toml"
-test -e "$cfg" || install -Dm600 /usr/share/doc/keydex/examples/keydex.toml "$cfg"
+keydex config init
+keydex config check
 ```
 
 <details>
 <summary>下载 GitHub 安装包或从源码构建</summary>
 
-从 [GitHub Releases](https://github.com/command-z-z/keydex/releases/tag/v2.0.0-rc.1) 下载二进制包和校验文件。在同一空目录中执行以下命令。
+从 [GitHub Releases](https://github.com/command-z-z/keydex/releases/tag/v2.0.0) 下载二进制包和校验文件。在同一空目录中执行以下命令。
 
 ```sh
-base=https://github.com/command-z-z/keydex/releases/download/v2.0.0-rc.1
-curl -fLO "$base/keydex-2.0.0-rc.1-linux-x86_64.tar.gz" &&
+base=https://github.com/command-z-z/keydex/releases/download/v2.0.0
+curl -fLO "$base/keydex-2.0.0-linux-x86_64.tar.gz" &&
 curl -fLO "$base/SHA256SUMS" &&
 sha256sum --check --ignore-missing SHA256SUMS &&
-tar -xzf keydex-2.0.0-rc.1-linux-x86_64.tar.gz &&
-cd keydex-2.0.0-rc.1 &&
+tar -xzf keydex-2.0.0-linux-x86_64.tar.gz &&
+cd keydex-2.0.0 &&
 ./install.sh
 ```
 
@@ -77,7 +77,7 @@ cd keydex-2.0.0-rc.1 &&
 从源码构建需要 Rust 1.92+、Cargo、pkg-config、C 编译工具链，以及 Cairo、libxkbcommon、AT-SPI 和 GLib 开发库。打包脚本另需 Python 3。
 
 ```sh
-git clone --branch v2.0.0-rc.1 https://github.com/command-z-z/keydex.git
+git clone --branch v2.0.0 https://github.com/command-z-z/keydex.git
 cd keydex
 cargo build --release --locked
 ./target/release/keydex doctor
@@ -148,7 +148,13 @@ keydex grid --dry-run
 
 ## 配置与文档
 
-[配置示例](examples/keydex.toml) 默认使用 `chi_sim+eng`。没有配置文件时，默认语言为 `eng`。用 `keydex config path` 查看配置位置，修改后运行 `keydex config check`。常驻服务运行时再执行 `keydex reload`。
+以下选项均可按需启用，原有快捷键保持不变。
+
+- `keydex hints --alternate-hands` 在一个多字母标签内按 QWERTY 键位交替使用左右手。要长期启用，在 `[hints]` 下设置 `alternate_hands = true`，左右手各至少选两个不同字母。
+- `keydex grid --no-subgrid --precise` 输入行列后直接微调，按 Enter 点击。去掉 `--precise` 就会在第二个字母按下时点击大格中心。要默认跳过细分，在 `[grid]` 下设置 `subgrid = false`。
+- 将 `[recursive_grid]` 下的 `keys` 替换为 `levels = [["qw", "as"], ["rty", "fgh", "vbn"]]`，先分成四格，再分成九格。最后一种布局会重复使用，按 Backspace 退回上一级。
+
+[配置示例](examples/keydex.toml) 默认使用 `chi_sim+eng`。没有配置文件时，默认语言为 `eng`。用 `keydex config path` 查看配置位置，修改后运行 `keydex config check`。常驻服务运行时再执行 `keydex reload`。请使用本人拥有的普通文件，大小不超过 1 MiB，组和其他用户不可写。
 
 - [操作与命令参考](docs/usage.md) · [常驻服务、宏与事件](docs/daemon.md) · [更新记录](CHANGELOG.md)
 - [移植范围与测试](docs/porting.md) · [搜索基准](docs/performance.md) · [提交问题](https://github.com/command-z-z/keydex/issues)

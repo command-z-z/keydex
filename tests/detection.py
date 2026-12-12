@@ -89,6 +89,69 @@ print(os.environ["TSV"])
         items = self.dump("hints", "--strategy", "vision", "--search", "sz")["hints"]
         self.assertEqual([i["title"] for i in items], ["设置"])
 
+    def test_han_search_clicks_the_matching_ocr_box_inside_a_run(self):
+        # Tesseract reports adjacent buttons on one line, in one block.
+        self.env["TSV"] = (
+            "5\t1\t1\t1\t1\t1\t20\t40\t80\t20\t98\t确认删除\n"
+            "5\t1\t1\t1\t1\t2\t104\t42\t30\t18\t98\t取消"
+        )
+        for flag in ("--search", "--text"):
+            for query in ("取消", "qx", "qu xiao"):
+                with self.subTest(flag=flag, query=query):
+                    (item,) = self.dump("hints", "--strategy", "vision", flag, query)[
+                        "hints"
+                    ]
+                    self.assertEqual(
+                        (item["x"], item["y"], item["width"], item["height"]),
+                        (-196, 52, 30, 18),
+                    )
+
+    def test_han_pinyin_inside_one_word_moves_to_matched_characters(self):
+        self.env["TSV"] = "5\t1\t1\t1\t1\t1\t20\t40\t80\t20\t98\t系统设置"
+        (item,) = self.dump("hints", "--strategy", "segment", "--search", "sz")["hints"]
+        self.assertEqual((item["x"], item["width"]), (-240, 40))
+
+    def test_role_contour_empty_search_keeps_the_shape_detector(self):
+        self.env["SHAPES"] = "yes"
+        items = self.dump("hints", "--role", "contour", "--search")["hints"]
+        self.assertEqual([i["role"] for i in items], ["contour", "contour"])
+
+    def test_adjacent_complete_han_buttons_keep_separate_labels(self):
+        self.env["TSV"] = (
+            "5\t1\t1\t1\t1\t1\t20\t40\t80\t20\t98\t确认删除\n"
+            "5\t1\t1\t1\t1\t2\t104\t42\t30\t18\t98\t取消"
+        )
+        items = self.dump("hints", "--strategy", "vision")["hints"]
+        self.assertEqual([i["title"] for i in items], ["确认删除", "取消"])
+
+    def test_asymmetric_han_fragments_use_original_boxes_for_initials(self):
+        self.env["TSV"] = (
+            "5\t1\t1\t1\t1\t1\t20\t40\t50\t20\t98\t系统\n"
+            "5\t1\t1\t1\t1\t2\t70\t42\t13\t18\t98\t设\n"
+            "5\t1\t1\t1\t1\t3\t83\t42\t17\t18\t98\t置"
+        )
+        for flag in ("--search", "--text"):
+            (item,) = self.dump("hints", "--strategy", "segment", flag, "sz")["hints"]
+            self.assertEqual(
+                (item["x"], item["y"], item["width"], item["height"]),
+                (-230, 52, 30, 18),
+            )
+        (full,) = self.dump("hints", "--strategy", "segment", "--search", "xtsz")[
+            "hints"
+        ]
+        self.assertEqual((full["x"], full["width"]), (-280, 80))
+
+    def test_narrow_glyphs_from_tesseract_stay_searchable(self):
+        # Real chi_sim boxes for 系统设置 at 40pt, translated onto this screen.
+        self.env["TSV"] = (
+            "5\t1\t1\t1\t1\t1\t9\t62\t70\t49\t94\t系\n"
+            "5\t1\t1\t1\t1\t2\t83\t61\t50\t49\t96\t统\n"
+            "5\t1\t1\t1\t1\t3\t139\t63\t24\t48\t96\t设\n"
+            "5\t1\t1\t1\t1\t4\t185\t64\t30\t46\t96\t置"
+        )
+        (item,) = self.dump("hints", "--strategy", "vision", "--search", "sz")["hints"]
+        self.assertEqual((item["x"], item["width"]), (-161, 76))
+
     def test_role_never_returns_grid_fallback(self):
         result = self.dump("hints", "--role", "button")
         self.assertEqual((result["mode"], len(result["hints"])), ("hints", 0))

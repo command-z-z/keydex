@@ -4,7 +4,7 @@ use super::{MAX_OUTPUT, Reply, Step};
 use anyhow::{Result, ensure};
 use rustix::{
     fs::{MemfdFlags, memfd_create},
-    process::{Pid, Signal, kill_process_group},
+    process::{Pid, Signal, WaitId, WaitIdOptions, kill_process_group, waitid},
 };
 use std::{
     fs::File,
@@ -63,8 +63,21 @@ impl Worker {
         })
     }
 
+    // Leave the leader waitable until cleanup. Reaping first could let its
+    // numeric PID be reused for a different process group before killpg.
+    fn outcome(&self) -> rustix::io::Result<Option<bool>> {
+        let id = WaitId::Pid(Pid::from_child(&self.child));
+        let flags = WaitIdOptions::NOHANG | WaitIdOptions::EXITED | WaitIdOptions::NOWAIT;
+        loop {
+            match waitid(id.clone(), flags) {
+                Err(rustix::io::Errno::INTR) => continue,
+                status => return status.map(|s| s.map(|s| s.exit_status() == Some(0))),
+            }
+        }
+    }
+
     pub(super) fn finish(&mut self) -> Result<Option<(Reply, bool)>> {
-        let Some(status) = self.child.try_wait()? else {
+        let Some(success) = self.outcome()? else {
             return Ok(None);
         };
         fn read(file: &mut File) -> Result<String> {
@@ -79,16 +92,18 @@ impl Worker {
                 stdout: read(&mut self.stdout)?,
                 stderr: read(&mut self.stderr)?,
             },
-            status.success(),
+            success,
         )))
     }
 }
 
 impl Drop for Worker {
     fn drop(&mut self) {
-        if matches!(self.child.try_wait(), Ok(None)) {
+        // A failed leader may have left a screenshot/OCR helper running.
+        // Successful modes may intentionally launch apps or clipboard owners.
+        if matches!(self.outcome(), Ok(None | Some(false))) {
             let _ = kill_process_group(Pid::from_child(&self.child), Signal::KILL);
-            let _ = self.child.wait();
         }
+        let _ = self.child.wait();
     }
 }

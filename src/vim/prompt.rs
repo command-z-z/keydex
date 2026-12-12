@@ -6,6 +6,7 @@ use std::ops::Range;
 use unicode_segmentation::UnicodeSegmentation;
 
 pub(super) enum Prompt {
+    WriteOverflow,
     Substitute(super::substitute::Command),
     Character {
         command: char,
@@ -65,21 +66,26 @@ pub(super) fn printable(key: Key, shift: bool) -> Option<char> {
     (!c.is_control()).then_some(c)
 }
 
-fn modify(s: &mut String, key: Key, shift: bool, max: usize) {
+fn modify(s: &mut String, key: Key, shift: bool, max: usize) -> bool {
     if key == Key::Backspace {
         if let Some((start, _)) = s.grapheme_indices(true).next_back() {
             s.truncate(start);
         }
-    } else if let Some(c) = printable(key, shift)
-        && s.len() + c.len_utf8() <= max
-    {
+    } else if let Some(c) = printable(key, shift) {
+        if s.len() + c.len_utf8() > max {
+            return false;
+        }
         s.push(c);
     }
+    true
 }
 
 impl Vim {
     pub(super) fn prompt_view(&self, view: &mut View) {
         match &self.prompt {
+            Some(Prompt::WriteOverflow) => {
+                view.status = "VIM    Input exceeds 1024 bytes    Esc: discard".into();
+            }
             Some(Prompt::Substitute(command)) => command.view(self, view),
             Some(Prompt::Character { command, .. }) => {
                 view.status =
@@ -184,6 +190,7 @@ impl Vim {
             return Outcome::Continue;
         }
         match &mut prompt {
+            Prompt::WriteOverflow => {}
             Prompt::Substitute(command) => {
                 if let Some(outcome) = command.input(self, key, shift) {
                     return outcome;
@@ -256,7 +263,10 @@ impl Vim {
                         },
                     );
                 }
-                modify(text, key, shift, 1024);
+                if !modify(text, key, shift, 1024) {
+                    // Never submit a prefix or let trailing input become commands.
+                    prompt = Prompt::WriteOverflow;
+                }
             }
             Prompt::Replace { index, count } => {
                 if let Some(c) = printable(key, shift) {

@@ -2,11 +2,12 @@
 use super::{Badge, Point, Rect, Target, alphabet_keys, labels};
 use crate::search::{Index, Needle};
 use anyhow::Result;
-use std::collections::HashMap;
+use std::{collections::HashMap, ops::Range};
 
 struct Location {
     rect: Rect,
     names: Vec<(Index, String)>,
+    glyphs: Vec<Rect>,
 }
 
 pub(super) struct Hints {
@@ -15,8 +16,8 @@ pub(super) struct Hints {
     codes: Vec<String>,
 }
 
-#[derive(Clone, Copy)]
 struct Hit {
+    span: Option<Range<usize>>,
     site: usize,
     name: usize,
     slot: usize,
@@ -27,6 +28,41 @@ pub(super) struct Query {
     pub selected: usize,
     chosen: Option<usize>,
     hits: Vec<Hit>,
+}
+
+impl Location {
+    fn span(&self, name: usize, pattern: &str) -> Option<Range<usize>> {
+        if self.glyphs.is_empty() {
+            return None;
+        }
+        self.names.get(name)?.0.ranges(pattern).into_iter().next()
+    }
+
+    fn bounds(&self, span: Option<Range<usize>>) -> Rect {
+        let Some(cells) = span.and_then(|s| self.glyphs.get(s)) else {
+            return self.rect;
+        };
+        cells
+            .iter()
+            .copied()
+            .reduce(|a, b| {
+                let x = a.x.min(b.x);
+                let y = a.y.min(b.y);
+                Rect {
+                    x,
+                    y,
+                    w: (a.x + a.w as i32).max(b.x + b.w as i32).abs_diff(x),
+                    h: (a.y + a.h as i32).max(b.y + b.h as i32).abs_diff(y),
+                }
+            })
+            .unwrap_or(self.rect)
+    }
+}
+
+impl Hit {
+    fn rect(&self, hints: &Hints) -> Rect {
+        hints.sites[self.site].bounds(self.span.clone())
+    }
 }
 
 impl Hints {
@@ -55,6 +91,7 @@ impl Hints {
                 sites.push(Location {
                     rect,
                     names: vec![],
+                    glyphs: Vec::new(),
                 });
                 cells.insert((x, y), i);
                 i
@@ -62,7 +99,12 @@ impl Hints {
             by_rect.insert(rect, site);
         }
         let limit = 512.min(alphabet_keys(alphabet)?.len().pow(3));
-        let codes = labels(alphabet, sites.len().min(limit), reverse)?;
+        let count = sites.len().min(limit);
+        let codes = if crate::config::style().alternate_hands {
+            super::alternating::codes(alphabet, count, reverse)?
+        } else {
+            labels(alphabet, count, reverse)?
+        };
         Ok(Self {
             sites,
             by_rect,
@@ -83,6 +125,18 @@ impl Hints {
                     if !names[last].0.text.is_empty() {
                         names.swap(0, last);
                     }
+                }
+            }
+        }
+    }
+
+    pub fn set_ocr_glyphs(&mut self, glyphs: Vec<(Rect, Vec<Rect>)>, filter: Option<&str>) {
+        for (rect, cells) in glyphs {
+            if let Some(&i) = self.by_rect.get(&rect) {
+                let site = &mut self.sites[i];
+                site.glyphs = cells;
+                if let Some(filter) = filter {
+                    site.rect = site.bounds(site.span(0, filter));
                 }
             }
         }
@@ -123,6 +177,7 @@ impl Hints {
                 .map(|site| Hit {
                     site,
                     name: 0,
+                    span: None,
                     slot: site,
                 })
                 .collect();
@@ -164,7 +219,12 @@ impl Hints {
                 } else {
                     free.next().expect("one code per visible result")
                 };
-                Hit { site, name, slot }
+                Hit {
+                    site,
+                    name,
+                    slot,
+                    span: self.sites[site].span(name, pattern),
+                }
             })
             .collect()
     }
@@ -189,7 +249,7 @@ impl Hints {
             query
                 .hits
                 .iter()
-                .map(|hit| self.sites[hit.site].rect.center())
+                .map(|hit| hit.rect(self).center())
                 .min_by_key(distance)
         } else {
             self.sites[..self.codes.len()]
@@ -200,19 +260,25 @@ impl Hints {
     }
 
     pub fn rects(&mut self) -> impl Iterator<Item = &mut Rect> {
-        self.sites.iter_mut().map(|p| &mut p.rect)
+        self.sites
+            .iter_mut()
+            .flat_map(|p| std::iter::once(&mut p.rect).chain(p.glyphs.iter_mut()))
     }
 
     pub fn badges(&self, query: Option<&Query>) -> Vec<Badge> {
-        let badge = |site: usize, slot: usize| Badge {
-            rect: self.sites[site].rect,
+        let badge = |rect: Rect, slot: usize| Badge {
+            rect,
             label: self.codes[slot].clone(),
             typed: 0,
         };
         match query {
-            Some(q) => q.hits.iter().map(|hit| badge(hit.site, hit.slot)).collect(),
+            Some(q) => q
+                .hits
+                .iter()
+                .map(|hit| badge(hit.rect(self), hit.slot))
+                .collect(),
             None => (0..self.codes.len())
-                .map(|site| badge(site, site))
+                .map(|site| badge(self.sites[site].rect, site))
                 .collect(),
         }
     }
@@ -229,9 +295,7 @@ impl Query {
     }
 
     pub fn selected_rect(&self, hints: &Hints) -> Option<Rect> {
-        self.hits
-            .get(self.selected)
-            .map(|hit| hints.sites[hit.site].rect)
+        self.hits.get(self.selected).map(|hit| hit.rect(hints))
     }
 
     pub fn update(&mut self, hints: &Hints) {

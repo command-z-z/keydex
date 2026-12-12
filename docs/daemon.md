@@ -33,6 +33,8 @@ keydex stop
 | `keydex reload` | 重新检查配置并加载宏。校验出错时保留上次通过检查的配置 |
 | `keydex stop` | 取消任务，关闭事件流并停止服务 |
 
+服务启动的模式异常退出或被取消时，服务会停止同组内仍在工作的截图、识别等辅助进程。自定义模式正常启动的应用会继续运行。
+
 通过服务启动的任务读取服务启动或最近一次成功重载时的配置。中途重载不会改变已开始的宏。服务离线时，使用 `toggle` 的快捷键仍能打开模式，此时按 Esc 关闭。
 
 服务一次处理一个交互任务。按 Super + I 打开标签后，可直接按 Super + Shift + I 切换网格，再按同一组快捷键关闭。比较的是模式和原始参数列表，参数顺序变化也会触发切换。切换时会取消原有宏尚未执行的步骤。通过 `run` 或 `macro` 请求第二个交互任务仍会报忙。
@@ -91,7 +93,7 @@ keydex watch --event started,finished
 
 使用快捷键时，`toggle` 立即返回任务启动状态。后台执行失败时可用 `keydex status` 查看 `last_error`，下一次交互开始时该字段会清空。失败事件的 `error` 字段和后台服务日志中的快捷键故障提示仅提供简要原因，不转发 OCR 内容、剪贴板文本、目标 JSON 或完整参数。需要原始错误时，在终端使用 `keydex run MODE` 重试。
 
-服务通过 `$XDG_RUNTIME_DIR/keydex/daemon.sock` 通信。运行目录须为当前用户独占，套接字权限为 `0600`，两端都会验证用户身份。单个请求小于 128 KiB。脚本可直接在套接字上发送以换行结束的 JSON 参数数组，如 `["query","monitors"]`。每次连接发送一条请求，保持连接直到收到 `"Done"` 或包含 `Error` 的 JSON 对象。事件封装在 `Event` 字段中，命令结果位于 `Output.stdout` 和 `Output.stderr`。
+服务通过 `$XDG_RUNTIME_DIR/keydex/daemon.sock` 通信。运行目录须为当前用户独占，套接字权限为 `0600`，两端都会验证用户身份。单个请求小于 128 KiB，连接后应在两秒内发送完整的请求行。服务最多暂存 32 条未收完的请求，等待期间可照常切换或取消模式。脚本可直接在套接字上发送以换行结束的 JSON 参数数组，如 `["query","monitors"]`。每次连接发送一条请求，保持连接直到收到 `"Done"` 或包含 `Error` 的 JSON 对象。事件封装在 `Event` 字段中，命令结果位于 `Output.stdout` 和 `Output.stderr`。
 
 要使用 [systemd 用户服务](../examples/keydex.service)，先将可执行文件安装到 `~/.local/bin/keydex`，再在项目目录执行下列命令。已启动的前台服务需先停止。
 

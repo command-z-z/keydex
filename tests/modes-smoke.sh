@@ -8,7 +8,7 @@ cd "$(dirname "$0")/.."
 exe="$(realpath "${1:-target/debug/keydex}")"
 test -x "$exe"
 runtime="$(mktemp -d)"
-trap 'rm -r --one-file-system -- "$runtime"' EXIT
+trap 'rm -rf --one-file-system -- "$runtime"' EXIT
 export XDG_RUNTIME_DIR="$runtime" HOME="$runtime" XDG_CONFIG_HOME="$runtime/config" XDG_CACHE_HOME="$runtime/cache"
 export WLR_BACKENDS=headless WLR_HEADLESS_OUTPUTS=2 WLR_RENDERER=pixman WLR_LIBINPUT_NO_DEVICES=1
 export XDG_CURRENT_DESKTOP=sway GDK_BACKEND=wayland GTK_A11Y=none GSK_RENDERER=cairo GIO_USE_VFS=local
@@ -21,10 +21,10 @@ xwayland disable
 CONF
 # No host session services or portals in this bus.
 sed '/<standard_session_servicedirs \/>/d' /usr/share/dbus-1/session.conf > "$runtime/bus.conf"
-timeout 30s dbus-run-session --config-file="$runtime/bus.conf" -- bash -seu -- "$exe" <<'ISOLATED'
+timeout 45s dbus-run-session --config-file="$runtime/bus.conf" -- bash -seu -- "$exe" <<'ISOLATED'
 sway -c "$XDG_RUNTIME_DIR/sway.conf" 2>"$XDG_RUNTIME_DIR/sway.log" &
 compositor=$!
-trap 'kill "$compositor" 2>/dev/null || true' EXIT
+trap 'kill "$compositor" 2>/dev/null || true; wait "$compositor" 2>/dev/null || true' EXIT
 for i in {1..50}; do
     WAYLAND_DISPLAY=$(find "$XDG_RUNTIME_DIR" -type s -name 'wayland-*' -print -quit)
     SWAYSOCK=$(find "$XDG_RUNTIME_DIR" -type s -name 'sway-ipc*.sock' -print -quit)
@@ -34,9 +34,9 @@ done
 if [[ ! -S "$WAYLAND_DISPLAY" || ! -S "$SWAYSOCK" ]]; then cat "$XDG_RUNTIME_DIR/sway.log"; exit 1; fi
 export WAYLAND_DISPLAY SWAYSOCK
 # Keep a keyboard available while individual wtype senders come and go.
-wtype -s 25000 &
+wtype -s 40000 &
 keyboard=$!
-trap 'kill "$keyboard" "$compositor" 2>/dev/null || true' EXIT
+trap 'kill "$keyboard" "$compositor" 2>/dev/null || true; wait "$compositor" 2>/dev/null || true' EXIT
 python3 - "$1" <<'PY'
 import json
 import os
@@ -144,7 +144,14 @@ if (shutil.which("grim") and shutil.which("tesseract") and shutil.which("fc-list
     x, y = map(int, where.split())
     # The third glyph is just right of center. The old search jumped to 系.
     assert 512 < x < 570 and abs(y - 384) < 32, (x, y)
-    print("Real Chinese OCR and /sz moved to 设 in 系统设置.")
+    for strategy in ("vision", "segment"):
+        args = ["hints", "--strategy", strategy, "--lang", "chi_sim", "--capture-scope", "window"]
+        target, = json.loads(subprocess.check_output([sys.argv[1], *args, "--search", "sz", "--dump"]))["hints"]
+        cx, cy = target["x"] + target["width"] // 2, target["y"] + target["height"] // 2
+        assert 540 < cx < 615 and abs(cy - 384) < 32, target
+        assert run(*args, "--dry-run", keys=["slash", "s", "z", "Return"], delay=1.3) == f"{cx} {cy}"
+        assert run(*args, "--search", "sz", "--dry-run", keys=["Return"], delay=1.3) == f"{cx} {cy}"
+    print("Chinese OCR: Vim found 设 and both Hints strategies selected 设置 in 系统设置.")
 assert run("scroll", "--dry-run", keys=["3", "j", "Escape"]) == "scroll 0 3"
 assert not wheel
 run("scroll", keys=[*'hjkldu', "Escape"])

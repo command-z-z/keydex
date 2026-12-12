@@ -17,6 +17,8 @@ mod state {
     pub const DEFUNCT: u32 = 6;
     pub const EDITABLE: u32 = 7;
     pub const ENABLED: u32 = 8;
+    pub const FOCUSED: u32 = 12;
+    pub const READ_ONLY: u32 = 43;
     pub const ICONIFIED: u32 = 15;
     pub const SENSITIVE: u32 = 24;
     pub const SHOWING: u32 = 25;
@@ -219,59 +221,85 @@ pub struct EditCheck<'a> {
     pub replace_chars: usize,
 }
 
-/// Verify a Vim write against a visible editable text control. Password,
-/// terminal and generic container roles cannot authorize keyboard injection.
-pub fn editable(
+/// Keep the original AT-SPI object alive across the click. A second control
+/// in the same window (even at the same coordinates) cannot authorize a write.
+pub struct EditTarget {
+    node: Node,
+    bounds: Rect,
+}
+
+fn edit_bounds(node: &Node, window: Rect, focused: bool) -> Option<Rect> {
+    if !matches!(node.role(), 61 | 77 | 79 | 94) {
+        return None;
+    }
+    let states = node.states()?;
+    if visible(&states)
+        && states.has(state::EDITABLE)
+        && !states.has(state::READ_ONLY)
+        && (states.has(state::SENSITIVE) || states.has(state::ENABLED))
+        && (!focused || states.has(state::FOCUSED))
+    {
+        return position(node.extents()?, window);
+    }
+    None
+}
+
+impl EditTarget {
+    pub fn focused(&self, window: Rect) -> bool {
+        self.node.refresh();
+        edit_bounds(&self.node, window, true) == Some(self.bounds)
+    }
+
+    pub fn prepare(&self, window: Rect, check: EditCheck<'_>) -> bool {
+        self.focused(window) && self.node.prepare_edit(check)
+    }
+}
+
+/// Password, terminal and generic container roles cannot authorize editing.
+pub fn edit_target(
     pid: u32,
     window: Rect,
     point: crate::session::Point,
-    expected: Option<EditCheck<'_>>,
-) -> Result<bool> {
+) -> Result<Option<EditTarget>> {
     fn visit(
         node: &Node,
         window: Rect,
         point: crate::session::Point,
-        expected: Option<EditCheck<'_>>,
         remaining: &mut i32,
         depth: u8,
-    ) -> bool {
-        const FOCUSED: u32 = 12;
+    ) -> Option<EditTarget> {
         if depth == 0 {
-            return false;
+            return None;
         }
         for child in node.children(*remaining) {
             if *remaining == 0 {
                 break;
             }
             *remaining -= 1;
-            let role = child.role();
-            if matches!(role, 40 | 60) {
+            if matches!(child.role(), 40 | 60) {
                 continue;
             }
-            if matches!(role, 61 | 77 | 79 | 94)
-                && let Some(states) = child.states()
-                && visible(&states)
-                && states.has(state::EDITABLE)
-                && (states.has(state::SENSITIVE) || states.has(state::ENABLED))
-                && (expected.is_none() || states.has(FOCUSED))
-                && let Some(bounds) = child.extents().and_then(|r| position(r, window))
+            if let Some(bounds) = edit_bounds(&child, window, false)
                 && point.x >= bounds.x
                 && point.y >= bounds.y
                 && point.x.abs_diff(bounds.x) < bounds.w
                 && point.y.abs_diff(bounds.y) < bounds.h
             {
-                return expected.is_none_or(|check| child.prepare_edit(check));
+                return Some(EditTarget {
+                    node: child,
+                    bounds,
+                });
             }
-            if visit(&child, window, point, expected, remaining, depth - 1) {
-                return true;
+            if let Some(target) = visit(&child, window, point, remaining, depth - 1) {
+                return Some(target);
             }
         }
-        false
+        None
     }
     let Some(frame) = focused_frame(pid, window)? else {
-        return Ok(false);
+        return Ok(None);
     };
-    Ok(visit(&frame, window, point, expected, &mut 4096, 48))
+    Ok(visit(&frame, window, point, &mut 4096, 48))
 }
 
 #[cfg(test)]

@@ -21,7 +21,7 @@ sed "s|<standard_session_servicedirs />|<servicedir>$runtime/data/dbus-1/service
 timeout 50s dbus-run-session --config-file="$runtime/bus.conf" -- bash -seu -- "$exe" <<'ISOLATED'
 sway -c "$XDG_RUNTIME_DIR/sway.conf" 2>"$XDG_RUNTIME_DIR/sway.log" &
 compositor=$!
-trap 'kill "$compositor" 2>/dev/null || true' EXIT
+trap 'kill "$compositor" 2>/dev/null || true; wait "$compositor" 2>/dev/null || true' EXIT
 for i in {1..50}; do
     socket=$(find "$XDG_RUNTIME_DIR" -type s -name 'wayland-*' -print -quit)
     [[ -n "$socket" ]] && break
@@ -37,13 +37,14 @@ registry=$!
 # Headless Sway has no physical keyboard. Keep one present for the whole run.
 wtype -s 45000 &
 keyboard=$!
-trap 'kill "$keyboard" "$registry" "$compositor" 2>/dev/null || true' EXIT
+trap 'kill "$keyboard" "$registry" "$compositor" 2>/dev/null || true; wait "$compositor" 2>/dev/null || true' EXIT
 python3 - "$1" <<'PY'
 import json
 from pathlib import Path
 import subprocess
 import sys
 import time
+from tempfile import TemporaryFile
 import gi
 gi.require_version('Gtk', '4.0')
 gi.require_version('Gdk', '4.0')
@@ -84,7 +85,8 @@ def pump_until(done, seconds=5):
         time.sleep(.002)
 
 def run(*args, keys=(), held=None):
-    with subprocess.Popen([sys.argv[1], *args], stdout=subprocess.PIPE, text=True) as proc:
+    # A 512-item dump can fill a pipe while GTK is processing events.
+    with TemporaryFile(mode="w+") as output, subprocess.Popen([sys.argv[1], *args], stdout=output) as proc:
         if keys:
             start = time.monotonic()
             pump_until(lambda: time.monotonic() - start > .45)
@@ -96,7 +98,8 @@ def run(*args, keys=(), held=None):
             subprocess.run(["wtype", *sequence], check=True)
         pump_until(lambda: proc.poll() is not None)
         assert proc.returncode == 0, args
-        return proc.stdout.read().strip()
+        output.seek(0)
+        return output.read().strip()
 
 pump_until(window.is_active)
 assert run("bisect", "--dry-run", keys=["n","Return"]) == "768 576"
@@ -126,6 +129,17 @@ dense = json.dumps({"hints": [
 lookup = ["hints","--targets",dense,"--search","sz"]
 assert [h["title"] for h in json.loads(run(*lookup,"--dump"))["hints"]] == ["设置"]
 assert run(*lookup,"--dry-run",keys=["Return"]) == "10 409"
+for extra in [[],["--reverse"]]:
+    alternate = ["hints","--targets",dense,"--alternate-hands",*extra]
+    tags = [i["label"] for i in json.loads(run(*alternate,"--dump"))["hints"]]
+    assert len(set(tags)) == 512
+    ordered = sorted(tags)
+    assert all(not b.startswith(a) for a,b in zip(ordered,ordered[1:]))
+    left = "ASDFG"
+    assert all((a in left)!=(b in left) for tag in tags for a,b in zip(tag,tag[1:]))
+    if extra:
+        assert len(set(map(len,tags))) == 1
+    assert run(*alternate,"--dry-run",keys=tags[511].lower()) == "940 384"
 aliases = json.dumps({"hints": [
     {"x": x, "y": 100, "width": 40, "height": 20, "title": title}
     for title,x in [("Saved",150),("Other",250),("Save",250)]
@@ -148,6 +162,19 @@ layout = ["--config",str(grid)]
 assert len(json.loads(run("grid",*layout,"--dump"))["hints"]) == 6
 assert run("grid",*layout,"--dry-run",keys="wtq") == "739 448"
 assert run("recursive_grid",*layout,"--dry-run",keys=["z","Return"]) == "170 128"
+
+assert run("grid", "--no-subgrid", "--precise", "--dry-run", keys=["a","a","Right","Return"]) == "57 42"
+grid.write_text("""[grid]
+subgrid = false
+[recursive_grid]
+levels = [["qw","as"], ["abc","def"]]
+""")
+assert run("grid",*layout,"--dry-run",keys=["a","a","Escape"]) == "56 42"
+first = json.loads(run("recursive_grid",*layout,"--dump"))["hints"]
+assert [h["label"] for h in first] == ["Q","W","A","S"]
+assert run("recursive_grid",*layout,"--dry-run",keys=["w","f","Return"]) == "938 288"
+assert run("recursive_grid",*layout,"--dry-run",keys=["w","f","a","Return"]) == "881 240"
+assert run("recursive_grid",*layout,"--dry-run",keys=["w","BackSpace","s","Return"]) == "768 576"
 
 # Detect a renamed GTK button while the overlay is active. F5 and the idle
 # timer should both acquire live names on a second scan.

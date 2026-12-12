@@ -21,7 +21,7 @@ sed "s|<standard_session_servicedirs />|<servicedir>$runtime/data/dbus-1/service
 timeout 45s dbus-run-session --config-file="$runtime/bus.conf" -- bash -seu -- "$exe" <<'ISOLATED'
 sway -c "$XDG_RUNTIME_DIR/sway.conf" 2>"$XDG_RUNTIME_DIR/sway.log" &
 compositor=$!
-trap 'kill "$compositor" 2>/dev/null || true' EXIT
+trap 'kill "$compositor" 2>/dev/null || true; wait "$compositor" 2>/dev/null || true' EXIT
 for i in {1..50}; do
     socket=$(find "$XDG_RUNTIME_DIR" -type s -name 'wayland-*' -print -quit)
     [[ -n "$socket" ]] && break
@@ -37,7 +37,7 @@ registry=$!
 # Headless Sway has no physical keyboard. Keep one present for the whole run.
 wtype -s 40000 &
 keyboard=$!
-trap 'kill "$keyboard" "$registry" "$compositor" 2>/dev/null || true' EXIT
+trap 'kill "$keyboard" "$registry" "$compositor" 2>/dev/null || true; wait "$compositor" 2>/dev/null || true' EXIT
 python3 - "$1" <<'PY'
 import json
 import os
@@ -79,6 +79,9 @@ css.load_from_string("entry { font-family: monospace; font-size: 18px; }")
 Gtk.StyleContext.add_provider_for_display(window.get_display(), css, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
 entry.set_text("hello")
 box.append(entry)
+other = Gtk.Entry()
+other.set_text("keep me")
+box.append(other)
 activated = []
 entry.connect("activate", lambda _: activated.append(True))
 modifiers = []
@@ -119,7 +122,7 @@ def test_env(static_target=False, stale=False):
         + "{x}\t{y}\t{width}\t{height}\t98\t{text}".format(**word))
     return env
 
-def run(keys, preview=False, editable=True, static_target=False, stale=False):
+def run(keys, preview=False, editable=True, static_target=False, stale=False, redirect=False):
     env=test_env(static_target,stale)
     cmd=[sys.argv[1],"vim"]
     if editable:
@@ -141,6 +144,9 @@ def run(keys, preview=False, editable=True, static_target=False, stale=False):
         out, err = proc.communicate()
         if static_target:
             assert proc.returncode and "editable" in err, err
+        elif redirect:
+            assert other.get_text()=="keep me", other.get_text()
+            assert proc.returncode and "focus" in err, err
         elif stale:
             assert proc.returncode and "match" in err, err
         else:
@@ -149,6 +155,16 @@ def run(keys, preview=False, editable=True, static_target=False, stale=False):
 
 pump(window.is_active)
 pause(.2)
+# Selecting a range may focus a different field inside the same window.
+def redirect_selection(field, _spec):
+    if field.get_selection_bounds() == (0, 1):
+        other.grab_focus()
+
+handler = entry.connect("notify::cursor-position", redirect_selection)
+run(["r","z"], redirect=True)
+entry.disconnect(handler)
+assert window.get_focus() == other.get_first_child()
+assert entry.get_text()=="hello" and other.get_text()=="keep me"
 assert run(["slash","e","Return","v","l","y"],preview=True,editable=False)=="el"
 assert json.loads(run(["x"],preview=True))["edit"]["count"] == 1
 run(["x"], static_target=True)

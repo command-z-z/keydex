@@ -6,7 +6,7 @@ cd "$(dirname "$0")/.."
 exe="$(realpath "${1:-target/debug/keydex}")"
 test -x "$exe"
 runtime="$(mktemp -d)"
-trap 'rm -r --one-file-system -- "$runtime"' EXIT
+trap 'rm -rf --one-file-system -- "$runtime"' EXIT
 export XDG_RUNTIME_DIR="$runtime" HOME="$runtime" XDG_CONFIG_HOME="$runtime/config" XDG_CACHE_HOME="$runtime/cache"
 export WLR_BACKENDS=headless WLR_RENDERER=pixman WLR_LIBINPUT_NO_DEVICES=1
 export XDG_CURRENT_DESKTOP=labwc

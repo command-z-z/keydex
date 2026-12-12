@@ -5,6 +5,7 @@ cd "$(dirname "$0")/.."
 exe=$(realpath "${1:-target/debug/keydex}")
 test -x "$exe"
 timeout 25s python3 - "$exe" <<'PY'
+from contextlib import ExitStack
 import json
 import os
 import signal
@@ -100,6 +101,19 @@ time.sleep(12)
         config.write_text('[macros]\ninspect = [["monitor", "--dump"]]\n')
         run("reload")
         assert len(run("macro", "inspect").splitlines()) == 1
+        # An unexpected FIFO must be rejected before waiting for a writer.
+        backup = config.with_suffix(".old")
+        config.rename(backup)
+        os.mkfifo(config, 0o600)
+        try:
+            reload = spawn("reload")
+            assert reload.wait(timeout=1) != 0
+            assert json.loads(run("status"))["macros"] == ["inspect"]
+        finally:
+            # Let an old build finish its blocking open on assertion failure.
+            os.close(os.open(config, os.O_RDWR | os.O_NONBLOCK))
+            config.unlink()
+            backup.rename(config)
         run("query", "hints", "--targets", "broken", ok=False)
         run("toggle", "hints", "--strategy", "contour", "--dry-run")
         until(marker.exists)
@@ -137,6 +151,40 @@ time.sleep(12)
         probe.terminate()
         probe.wait(timeout=2)
         until(lambda: not Path(f"/proc/{probe_pid}/exe").exists())
+        # A partial request must not hold up cancellation or be parsed as a
+        # different command. Deliberately split a request across two writes.
+        marker.unlink()
+        run("toggle", "hints", "--strategy", "contour", "--dry-run")
+        until(marker.exists)
+        with ExitStack() as clients:
+            waiting = []
+            for _ in range(32):
+                partial = clients.enter_context(socket.socket(socket.AF_UNIX))
+                partial.connect(str(sock))
+                partial.sendall(b'["stat')
+                waiting.append(partial)
+            run("cancel")
+            assert json.loads(run("status"))["mode"] is None
+            for partial in waiting:
+                partial.sendall(b'us"]\n')
+                event = json.loads(partial.makefile().readline())["Event"]
+                assert event["mode"] is None
+        until(lambda: not Path(f"/proc/{marker.read_text()}/exe").exists())
+
+        # Simulate a worker crash during a capture. The daemon still owns
+        # the step's helpers even though their immediate parent has exited.
+        marker.unlink()
+        crashed = spawn("run", "hints", "--strategy", "contour", "--dry-run")
+        until(marker.exists)
+        helper_pid = int(marker.read_text())
+        worker_pid = os.getpgid(helper_pid)
+        assert str(worker_pid) in Path(f"/proc/{daemon.pid}/task/{daemon.pid}/children").read_text().split()
+        os.kill(worker_pid, signal.SIGKILL)
+        assert crashed.wait(timeout=2) != 0
+        until(lambda: not Path(f"/proc/{helper_pid}/exe").exists())
+        state = json.loads(run("status"))
+        assert state["mode"] is None and state["last_error"], state
+        assert json.loads(run("query","cursor")) == {"x":-123,"y":567}
         # Failed hotkeys have no CLI waiting for stderr. Keep diagnostics but
         # never leak user config, OCR results, clipboard contents or arguments.
         run("toggle", "mode", "private-secret-name")
@@ -244,7 +292,13 @@ if entry[0] == "slow":
         until(lambda: (root / "slowpid").is_file())
         t0 = time.monotonic()
         assert running() and time.monotonic() - t0 < 1
-        until(lambda: not Path(f"/proc/{(root/'slowpid').read_text()}/exe").exists())
+        with socket.socket(socket.AF_UNIX) as idle:
+            idle.settimeout(3)
+            idle.connect(str(sock))
+            idle.sendall(b'["watch"')
+            until(lambda: not Path(f"/proc/{(root/'slowpid').read_text()}/exe").exists())
+            assert "Error" in json.loads(idle.makefile().readline())
+        assert running()
         run("stop")
         assert daemon.wait(timeout=3) == 0
         sock.write_text("keep")

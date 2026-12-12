@@ -1,3 +1,4 @@
+pub(crate) mod alternating;
 mod grid;
 mod hints;
 use anyhow::Result;
@@ -226,6 +227,10 @@ impl Session {
         self.hints.describe(self.screen, targets);
     }
 
+    pub fn set_ocr_glyphs(&mut self, glyphs: Vec<(Rect, Vec<Rect>)>, filter: Option<&str>) {
+        self.hints.set_ocr_glyphs(glyphs, filter);
+    }
+
     pub fn description(&self, label: &str) -> (&str, &str) {
         self.hints.description(label, self.query.as_ref())
     }
@@ -310,7 +315,7 @@ impl Session {
             Mode::Hints => self.hints.badges(None),
             Mode::Grid | Mode::RecursiveGrid => {
                 self.grid_keys
-                    .cells(self.region(), self.mode, !self.history.is_empty())
+                    .cells(self.region(), self.mode, self.history.len())
             }
             Mode::Bisect => vec![],
         }
@@ -340,7 +345,7 @@ impl Session {
         let status = match self.mode {
             Mode::Hints => format!("HINTS   {} targets   /: search   F5: refresh", badges.len()),
             Mode::Grid | Mode::RecursiveGrid => {
-                self.grid_keys.status(self.mode, !self.history.is_empty())
+                self.grid_keys.status(self.mode, self.history.len())
             }
             Mode::Bisect => "BISECT   H J K L / Y U B N   Enter: select   Space: reset".to_owned(),
         };
@@ -402,7 +407,9 @@ impl Session {
                         return Outcome::Continue;
                     }
                     if self.mode == Mode::RecursiveGrid
-                        || (self.mode == Mode::Grid && self.history.is_empty())
+                        || (self.mode == Mode::Grid
+                            && self.grid_keys.subgrid
+                            && self.history.is_empty())
                     {
                         self.history
                             .push((badge.rect, std::mem::take(&mut self.prefix)));

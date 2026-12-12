@@ -312,17 +312,21 @@ impl Edit {
         };
         let keys = self.change.keys()?;
         check()?;
-        ensure!(
-            accessibility::editable(window.pid, window.rect, self.at, None)?,
-            "edit cancelled: AT-SPI could not verify an editable text field here"
-        );
+        let target = accessibility::edit_target(window.pid, window.rect, self.at)?
+            .context("edit cancelled: AT-SPI could not verify an editable text field here")?;
         check()?;
         pointer.perform(desktop, self.at, Action::LeftClick)?;
         ensure!(
-            accessibility::editable(window.pid, window.rect, self.at, Some(edit_check))?,
+            target.prepare(window.rect, edit_check),
             "edit cancelled: focused text at caret does not match the OCR target"
         );
         check()?;
+        // Setting a selection can synchronously move focus to another field
+        // without changing the compositor's active window.
+        ensure!(
+            target.focused(window.rect),
+            "edit cancelled: text field lost focus"
+        );
         let mut child = Command::new("wtype")
             .args(keys.args)
             .stdin(Stdio::piped())

@@ -91,6 +91,9 @@ struct Options {
 pub struct Scan {
     pub words: Vec<Word>,
     pub shapes: Vec<Rect>,
+    /// Individual Han glyphs, indexed by the original hint rectangle. OCR
+    /// supplies word boxes, so only subdivide within a single token.
+    pub han: Vec<(Rect, Vec<Rect>)>,
 }
 
 struct Frame<'a> {
@@ -141,6 +144,7 @@ impl<'a> Frame<'a> {
 
     fn scan(&self, bytes: &[u8], options: Options) -> Result<Scan> {
         let mut words: Vec<Word> = Vec::new();
+        let mut han: Vec<(Rect, Vec<Rect>)> = Vec::new();
         let mut previous = None;
         for (line, mut word) in parse_ocr(bytes, options.confidence)? {
             let Some(rect) = self.convert(word.rect, options.rect) else {
@@ -149,14 +153,23 @@ impl<'a> Frame<'a> {
             word.rect = rect;
             // Never join separate OCR blocks. Keep Latin words individually
             // addressable even when Tesseract assigns two buttons one line.
-            if options.hints
-                && previous == Some(line)
-                && let Some(last) = words.last_mut()
-                && join_han(last, &word)
-            {
-                continue;
+            if options.hints && word.text.chars().all(is_han) {
+                if previous == Some(line)
+                    && let Some(last) = words.last_mut()
+                    && let Some((bounds, cells)) = han.last_mut()
+                    && join_han(last, &word)
+                {
+                    *bounds = last.rect;
+                    append_han(cells, &word);
+                    continue;
+                }
+                let mut cells = Vec::new();
+                append_han(&mut cells, &word);
+                han.push((rect, cells));
+                previous = Some(line);
+            } else {
+                previous = None;
             }
-            previous = Some(line);
             words.push(word);
         }
         // Segment uses a single frame. A word has a more precise click point
@@ -173,7 +186,7 @@ impl<'a> Frame<'a> {
                     && (shape.y..shape.y + shape.h as i32).contains(&p.y)
             })
         });
-        Ok(Scan { words, shapes })
+        Ok(Scan { words, shapes, han })
     }
 
     fn logical(&self, rect: Rect, width: u32, height: u32) -> Option<Rect> {
@@ -245,15 +258,47 @@ fn word(line: &str, threshold: u8) -> Option<(Line, Word)> {
     })
 }
 
+fn is_han(c: char) -> bool {
+    matches!(c,'㐀'..='鿿'|'豈'..='﫿'|'𠀀'..='𲎯')
+}
+
+fn append_han(cells: &mut Vec<Rect>, word: &Word) {
+    let r = word.rect;
+    // Tesseract sometimes reports a token whose right edge spans the next
+    // token. Stop the preceding glyph at the next known left edge.
+    if let Some(previous) = cells.last_mut()
+        && r.x > previous.x
+    {
+        previous.w = previous.w.min(r.x.abs_diff(previous.x));
+    }
+    let count = word.text.chars().count() as u64;
+    let edge = |i| (i * u64::from(r.w) / count) as u32;
+    for i in 0..count {
+        let left = edge(i);
+        cells.push(Rect {
+            x: r.x + left as i32,
+            w: (edge(i + 1) - left).max(1),
+            ..r
+        });
+    }
+}
+
 fn join_han(last: &mut Word, word: &Word) -> bool {
-    let han = |c: char| matches!(c,'㐀'..='鿿'|'豈'..='﫿'|'𠀀'..='𲎯');
     let a = last.rect;
     let b = word.rect;
     let height = a.h.min(b.h);
-    if !last.text.ends_with(han)
-        || !word.text.starts_with(han)
-        || b.x < a.x
-        || b.x > a.x + a.w as i32 + (height / 4) as i32
+    // Keep distinct multi-character buttons separate across a visible gap.
+    let separate_words = last.text.chars().nth(1).is_some() && word.text.chars().nth(1).is_some();
+    let gap = if separate_words {
+        height / 8
+    } else if b.w <= height * 3 / 4 && word.text.chars().nth(1).is_none() {
+        // A narrow single glyph may only cover part of its character cell.
+        height / 2
+    } else {
+        height / 4
+    };
+    if b.x < a.x
+        || b.x > a.x + a.w as i32 + gap as i32
         || a.center().y.abs_diff(b.center().y) > height / 3
     {
         return false;

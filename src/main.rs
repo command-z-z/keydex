@@ -63,7 +63,7 @@ enum CaptureScope {
 #[command(
     version,
     about = "Navigate Wayland, edit text and automate desktop actions with the keyboard",
-    after_help = "Use keydex config check or keydex config path for settings.
+    after_help = "Use keydex config init, config check or config path for settings.
 Session commands: daemon, status, run, toggle, cancel, reload, query, watch, macro, stop.
 Run keydex daemon --help for details."
 )]
@@ -106,6 +106,10 @@ struct Cli {
     #[arg(long)]
     precise: bool,
 
+    /// Select the center after the row and column keys, without a subgrid.
+    #[arg(long)]
+    no_subgrid: bool,
+
     /// Animate pointer motion for 0..2000 ms (drags default to 180 ms).
     #[arg(long,default_value_t=0,value_parser=clap::value_parser!(u64).range(..=2000))]
     smooth_ms: u64,
@@ -137,6 +141,10 @@ struct Cli {
     /// Letters to use for hints, in priority order.
     #[arg(long, default_value = "asdfghjkl")]
     alphabet: String,
+
+    /// Alternate left- and right-hand QWERTY letters within each hint.
+    #[arg(long)]
+    alternate_hands: bool,
 
     /// Use fixed-length labels varying the first key fastest.
     #[arg(long)]
@@ -226,14 +234,17 @@ fn doctor(desk: &Desktop) -> Result<()> {
             path.display()
         );
     }
-    println!(
-        "wl-copy: {}",
-        if Command::new("wl-copy").arg("--version").output().is_ok() {
-            "installed"
+    for (helper, feature) in [("wl-copy", "copy"), ("wl-paste", "paste")] {
+        if Command::new(helper)
+            .arg("--version")
+            .output()
+            .is_ok_and(|out| out.status.success())
+        {
+            println!("{helper}: installed");
         } else {
-            "missing (Vim copy disabled)"
+            println!("{helper}: unavailable (Vim {feature} disabled)");
         }
-    );
+    }
     if let Ok(output) = Command::new("tesseract").arg("--list-langs").output() {
         println!(
             "Tesseract languages: {}",
@@ -291,6 +302,10 @@ fn validate_mode_options(cli: &Cli) -> Result<()> {
         !cli.precise || matches!(cli.mode, Hints | Grid | RecursiveGrid | Bisect),
         "--precise requires a navigation mode"
     );
+    ensure!(
+        !cli.no_subgrid || cli.mode == Grid,
+        "--no-subgrid requires grid"
+    );
     ensure!(cli.mode == Vim || !cli.edit, "--edit requires vim");
     ensure!(
         !cli.edit || cli.targets.is_none(),
@@ -323,6 +338,10 @@ fn validate_mode_options(cli: &Cli) -> Result<()> {
         "repeat requires a navigation mode or live vim"
     );
     session::alphabet_keys(&cli.alphabet)?;
+    if cli.alternate_hands {
+        ensure!(cli.mode == Hints, "--alternate-hands requires hints");
+        session::alternating::check(&cli.alphabet)?;
+    }
     ensure!(
         !cli.edit || cli.action.is_none(),
         "--edit and --action cannot be combined"
@@ -347,16 +366,31 @@ fn main() -> Result<()> {
     };
     if cli.mode == Config {
         match cli.name.as_deref() {
+            Some("init") => {
+                config::init(&config_path)?;
+                println!("Created {}", config_path.display());
+            }
             Some("path") => println!("{}", config_path.display()),
             Some("check") => {
                 config::validate(&config_path)?;
                 println!("OK {}", config_path.display());
             }
-            _ => anyhow::bail!("use keydex config check or keydex config path"),
+            _ => anyhow::bail!("use keydex config init, config check or config path"),
         }
         return Ok(());
     }
-    if cli.mode != Doctor {
+    if cli.mode == Doctor {
+        println!("Keydex {}", env!("CARGO_PKG_VERSION"));
+        if cli.config.is_some() || config_path.try_exists()? {
+            config::validate(&config_path)?;
+            println!("Config: OK {}", config_path.display());
+        } else {
+            println!(
+                "Config: using defaults. Run keydex config init to create {}",
+                config_path.display()
+            );
+        }
+    } else {
         config::apply(&mut cli, &args, &config_path)?;
     }
     validate_mode_options(&cli)?;

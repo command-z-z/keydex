@@ -4,6 +4,8 @@ use anyhow::{Result, ensure};
 
 #[derive(Clone)]
 pub struct GridKeys {
+    pub subgrid: bool,
+    pub levels: Vec<Vec<String>>,
     pub row_keys: String,
     pub column_keys: String,
     pub subgrid_keys: String,
@@ -13,6 +15,8 @@ pub struct GridKeys {
 impl Default for GridKeys {
     fn default() -> Self {
         Self {
+            subgrid: true,
+            levels: Vec::new(),
             row_keys: "asdfghjkl".into(),
             column_keys: "asdfghjkl".into(),
             subgrid_keys: "asdfghjkl".into(),
@@ -37,17 +41,39 @@ impl GridKeys {
                 if fixed { "9" } else { "2..26" }
             );
         }
+        for (i, rows) in self.levels.iter().enumerate() {
+            let width = rows.first().map_or(0, String::len);
+            let keys = rows.concat();
+            ensure!(
+                width > 0
+                    && rows.iter().all(|row| row.len() == width)
+                    && alphabet_keys(&keys).is_ok_and(|v| v.len() == keys.len()),
+                "recursive_grid.levels[{}] needs equal-length rows with 2..26 unique ASCII letters",
+                i
+            );
+        }
         Ok(())
     }
 
-    pub(super) fn cells(&self, region: Rect, mode: Mode, refined: bool) -> Vec<Badge> {
-        let sub = match mode {
-            Mode::RecursiveGrid => Some(&self.recursive_keys),
-            Mode::Grid if refined => Some(&self.subgrid_keys),
-            _ => None,
+    // Levels track selection history, so Backspace and reset rewind the layout.
+    fn layout(&self, mode: Mode, depth: usize) -> Option<Vec<&str>> {
+        let keys = match mode {
+            Mode::RecursiveGrid => {
+                if let Some(rows) = self.levels.get(depth).or_else(|| self.levels.last()) {
+                    return Some(rows.iter().map(String::as_str).collect());
+                }
+                &self.recursive_keys
+            }
+            Mode::Grid if depth > 0 => &self.subgrid_keys,
+            _ => return None,
         };
-        let (rows, cols) = if sub.is_some() {
-            (3, 3)
+        Some(vec![&keys[..3], &keys[3..6], &keys[6..]])
+    }
+
+    pub(super) fn cells(&self, region: Rect, mode: Mode, depth: usize) -> Vec<Badge> {
+        let sub = self.layout(mode, depth);
+        let (rows, cols) = if let Some(keys) = &sub {
+            (keys.len() as u32, keys[0].len() as u32)
         } else {
             (self.row_keys.len() as u32, self.column_keys.len() as u32)
         };
@@ -67,8 +93,8 @@ impl GridKeys {
                     w,
                     h,
                 };
-                let label = if let Some(keys) = sub {
-                    letter(keys, row * cols + col).to_string()
+                let label = if let Some(keys) = &sub {
+                    letter(keys[row as usize], col).to_string()
                 } else {
                     format!(
                         "{}{}",
@@ -86,33 +112,31 @@ impl GridKeys {
         badges
     }
 
-    pub(super) fn status(&self, mode: Mode, refined: bool) -> String {
-        if mode == Mode::Grid && !refined {
+    pub(super) fn status(&self, mode: Mode, depth: usize) -> String {
+        let Some(keys) = self.layout(mode, depth) else {
+            let action = if self.subgrid { "refine" } else { "select" };
             return format!(
-                "GRID   {} × {}   Row + column",
+                "GRID   {} × {}   Row + column: {action}",
                 self.row_keys.len(),
                 self.column_keys.len()
             );
-        }
-        let (name, keys, action) = if mode == Mode::Grid {
-            ("GRID", &self.subgrid_keys, "center")
+        };
+        let (name, action) = if mode == Mode::Grid {
+            ("GRID", "center")
         } else {
-            ("ZOOM", &self.recursive_keys, "select   Space: reset")
+            ("ZOOM", "select   Space: reset")
         };
-        let row = |i| {
-            format!(
-                "{} {} {}",
-                letter(keys, i),
-                letter(keys, i + 1),
-                letter(keys, i + 2)
-            )
-        };
-        format!(
-            "{name}   {} / {} / {}   Enter: {action}",
-            row(0),
-            row(3),
-            row(6)
-        )
+        let rows = keys
+            .iter()
+            .map(|row| {
+                row.chars()
+                    .map(|c| c.to_ascii_uppercase().to_string())
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            })
+            .collect::<Vec<_>>()
+            .join(" / ");
+        format!("{name}   {rows}   Enter: {action}")
     }
 }
 

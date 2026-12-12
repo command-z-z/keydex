@@ -69,10 +69,99 @@ fn configuration_check_is_offline_and_rejects_unknown_settings() {
     assert!(check(
         "[hints]\nstrategy='vision'\n[apps.kitty.hints]\nalphabet='asd'\n[theme]\nbackground='#123abc'"
     ));
+    assert!(check(
+        "[recursive_grid]\nlevels=[['qw','as'],['abc','def']]\n[grid]\nsubgrid=false"
+    ));
+    for invalid in [
+        "[]",
+        "[[]]",
+        "[['a']]",
+        "[['qw','a']]",
+        "[['qQ','as']]",
+        "[['ab','中d']]",
+    ] {
+        assert!(!check(&format!("[recursive_grid]\nlevels={invalid}")));
+    }
+    assert!(check("[hints]\nalternate_hands=true\nalphabet='asdfjk'"));
+    assert!(!check("[hints]\nalternate_hands=true\nalphabet='qwer'"));
     assert!(!check("[hints]\nrefersh_ms=700"));
     assert!(!check("[theme]\nbackground='999'"));
     assert!(!check("[apps.foo.hints]\nrefresh_ms=1"));
     assert!(!check("[modes.foo]\na='unknown'"));
     std::fs::remove_file(file).unwrap();
     std::fs::remove_dir(dir).unwrap();
+}
+
+#[test]
+fn init_works_without_a_desktop_and_preserves_existing_config_and_symlinks() {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+    let temp = std::env::temp_dir().join(format!("keydex-init-{}", std::process::id()));
+    std::fs::create_dir(&temp).unwrap();
+    let dest = temp.join("keydex/config.toml");
+    let init = || {
+        Command::new(env!("CARGO_BIN_EXE_keydex"))
+            .args(["config", "init"])
+            .env_clear()
+            .env("XDG_CONFIG_HOME", &temp)
+            .output()
+            .unwrap()
+    };
+    let result = init();
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    assert_eq!(
+        std::fs::read(&dest).unwrap(),
+        include_bytes!("../examples/keydex.toml")
+    );
+    assert_eq!(
+        std::fs::metadata(&dest).unwrap().permissions().mode() & 0o077,
+        0
+    );
+    std::fs::write(&dest, "[hints]\nrepeat=true\n").unwrap();
+    assert!(!init().status.success());
+    assert_eq!(
+        std::fs::read_to_string(&dest).unwrap(),
+        "[hints]\nrepeat=true\n"
+    );
+    std::fs::remove_file(&dest).unwrap();
+    let other = temp.join("unrelated");
+    symlink(&other, &dest).unwrap();
+    assert!(!init().status.success());
+    assert!(!other.exists());
+    std::fs::remove_dir_all(temp).unwrap();
+}
+
+#[test]
+fn doctor_reports_version_and_config_before_connecting_to_wayland() {
+    let dir = std::env::temp_dir().join(format!("keydex-doctor-{}", std::process::id()));
+    std::fs::create_dir_all(dir.join("keydex")).unwrap();
+    let config = dir.join("keydex/config.toml");
+    let doctor = || {
+        Command::new(env!("CARGO_BIN_EXE_keydex"))
+            .arg("doctor")
+            .env_clear()
+            .env("XDG_CONFIG_HOME", &dir)
+            .env("PATH", &dir)
+            .output()
+            .unwrap()
+    };
+    let first = String::from_utf8(doctor().stdout).unwrap();
+    std::fs::write(&config, "[mistake]").unwrap();
+    let failed = doctor();
+    std::fs::write(&config, "[grid]\nsubgrid = false").unwrap();
+    let valid = String::from_utf8(doctor().stdout).unwrap();
+    std::fs::remove_dir_all(&dir).unwrap();
+    assert!(
+        first.contains(env!("CARGO_PKG_VERSION")) && first.contains("keydex config init"),
+        "{first}"
+    );
+    assert!(!failed.status.success());
+    assert!(String::from_utf8_lossy(&failed.stderr).contains("invalid config"));
+    assert!(
+        valid.contains(&format!("Config: OK {}", config.display())),
+        "{valid}"
+    );
 }

@@ -581,3 +581,33 @@ fn substitute_preview_shows_the_match_near_the_end_of_a_long_line() {
     );
     assert_eq!(view.highlights.len(), 3);
 }
+
+#[test]
+fn a_change_never_commits_a_silently_truncated_replacement() {
+    for prefix in ["ciw", "i", "a", "R"] {
+        let mut vim = doc().with_edit(true);
+        type_keys(&mut vim, prefix);
+        for _ in 0..1023 {
+            assert_eq!(vim.handle(Letter('a'), false), Continue);
+        }
+        // The last, three-byte character cannot fit in the edit buffer.
+        assert_eq!(vim.handle(Symbol('文'), false), Continue);
+        assert!(matches!(vim.handle(Enter, false), Continue), "{prefix}");
+        assert_eq!(type_keys(&mut vim, "dd"), Continue);
+        assert_eq!(vim.handle(Escape, false), Continue);
+        assert_eq!(type_keys(&mut vim, "yy"), Copy("Hello there".into()));
+    }
+}
+
+#[test]
+fn a_change_can_still_commit_at_the_exact_byte_limit() {
+    let mut vim = doc().with_edit(true);
+    type_keys(&mut vim, "ciw");
+    for _ in 0..1021 {
+        vim.handle(Letter('a'), false);
+    }
+    vim.handle(Symbol('文'), false);
+    assert!(matches!(vim.handle(Enter, false), Outcome::Edit(Edit {
+        change: Change::Write {text,..}, ..
+    }) if text.ends_with('文') && text.len() == 1024));
+}

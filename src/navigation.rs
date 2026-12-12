@@ -32,8 +32,7 @@ impl Pending<'_> {
         let Some(words) = self.reading.poll()? else {
             return Ok(None);
         };
-        let targets = ocr_targets(words);
-        build_session(self.cli, self.screen, Mode::Hints, targets, query).map(Some)
+        ocr_session(self.cli, self.screen, words, query).map(Some)
     }
 }
 
@@ -73,16 +72,12 @@ fn detect(cli: &Cli, desk: &Desktop, window: Option<Window>, force_ocr: bool) ->
         return Ok(Detection::Ready(mode, vec![]));
     }
     let capture = vision::Capture::new(desk, window, cli.capture_scope)?;
-    if search
+    if (search && role.as_deref() != Some("contour"))
         || force_ocr
         || matches!(cli.strategy, Strategy::Vision | Strategy::Segment)
         || role.as_deref() == Some("text")
     {
-        let reading = capture.read(cli)?;
-        if !cli.dump {
-            return Ok(Detection::Reading(reading));
-        }
-        return Ok(Detection::Ready(mode, ocr_targets(reading.wait()?)));
+        return Ok(Detection::Reading(capture.read(cli)?));
     }
     match capture.detect() {
         Ok(rects) if !auto || cli.role.is_some() || !rects.is_empty() => Ok(Detection::Ready(
@@ -105,8 +100,14 @@ fn detect(cli: &Cli, desk: &Desktop, window: Option<Window>, force_ocr: bool) ->
     }
 }
 
-fn ocr_targets(scan: vision::Scan) -> Vec<Target> {
-    scan.words
+fn ocr_session(
+    cli: &Cli,
+    screen: Rect,
+    scan: vision::Scan,
+    query: Option<&str>,
+) -> Result<Session> {
+    let targets = scan
+        .words
         .into_iter()
         .map(|word| Target {
             rect: word.rect,
@@ -118,7 +119,13 @@ fn ocr_targets(scan: vision::Scan) -> Vec<Target> {
             text: String::new(),
             role: "contour".into(),
         }))
-        .collect()
+        .collect();
+    let mut session = build_session(cli, screen, Mode::Hints, targets, None)?;
+    session.set_ocr_glyphs(scan.han, cli.text.as_deref());
+    if let Some(query) = query {
+        session.start_search(query.to_owned());
+    }
+    Ok(session)
 }
 
 fn build_session(
@@ -171,7 +178,7 @@ pub fn run(mut desk: Desktop, mut cli: Cli) -> Result<()> {
             Some(bytes) => Detection::Ready(Mode::Hints, desk.targets(bytes)?),
             None => detect(&cli, &desk, window, ocr)?,
         };
-        let (mode, targets, pending) = match detection {
+        let (mode, targets, mut pending) = match detection {
             Detection::Ready(mode, targets) => (mode, targets, None),
             Detection::Reading(reading) => (
                 Mode::Hints,
@@ -183,7 +190,11 @@ pub fn run(mut desk: Desktop, mut cli: Cli) -> Result<()> {
                 }),
             ),
         };
-        let session = build_session(&cli, screen, mode, targets, cli.search.as_deref())?;
+        let session = if let Some(pending) = pending.take_if(|_| cli.dump) {
+            ocr_session(&cli, screen, pending.reading.wait()?, cli.search.as_deref())?
+        } else {
+            build_session(&cli, screen, mode, targets, cli.search.as_deref())?
+        };
         if cli.dump {
             let hints:Vec<_>=session.view().badges.into_iter().map(|b|{
                 let r=b.rect;

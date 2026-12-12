@@ -1,4 +1,4 @@
-# 将本文件复制到 ~/.config/keydex/config.toml，运行 keydex mode read
+# Run keydex config init once, then try keydex mode read.
 # 每个键使用一个英文字母或数字。大写字母表示按住 Shift。
 [modes.read]
 j = "scroll_down"
@@ -23,6 +23,7 @@ F = "double_click"
 
 [hints]
 alphabet = "asdfghjkl"
+# alternate_hands = true  # Alternate QWERTY hands within each label.
 strategy = "auto"
 capture_scope = "auto"
 min_confidence = 35
@@ -34,9 +35,12 @@ refresh_ms = 0
 row_keys = "asdfghjkl"
 column_keys = "asdfghjkl"
 subgrid_keys = "asdfghjkl"
+# subgrid = false  # Pick the center immediately after the row and column.
 
 [recursive_grid]
 keys = "rtyfghvbn"
+# To change layouts with depth, replace keys above with the following line.
+# levels = [["qw", "as"], ["rty", "fgh", "vbn"]]
 
 [vim]
 capture_scope = "auto"

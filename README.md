@@ -4,7 +4,7 @@
 
 **Click a button, drag a selection, or copy text without reaching for the mouse.**
 
-[![Release candidate](https://img.shields.io/badge/release-v2.0.0--rc.1-23516d?style=flat-square)](https://github.com/command-z-z/keydex/releases/tag/v2.0.0-rc.1)
+[![Stable release](https://img.shields.io/badge/release-v2.0.0-23516d?style=flat-square)](https://github.com/command-z-z/keydex/releases/tag/v2.0.0)
 [![Arch Linux](https://img.shields.io/badge/AUR-keydex--wayland--bin-1793d1?style=flat-square)](https://aur.archlinux.org/packages/keydex-wayland-bin)
 [![License](https://img.shields.io/badge/license-MIT-237759?style=flat-square)](LICENSE)
 
@@ -32,7 +32,7 @@ In this example, type `g` to click **7** or `k` then `s` to click **4**. You don
 
 ## Install
 
-**v2.0.0-rc.1 is a release candidate.** The binary targets Linux x86_64 with glibc 2.39 or newer. Keydex uses `hyprctl` or `swaymsg` and requires layer-shell and the virtual pointer protocol.
+**[Keydex v2.0.0](CHANGELOG.md)** is the stable release. The binary targets Linux x86_64 with glibc 2.39 or newer. Keydex uses `hyprctl` or `swaymsg` and requires layer-shell and the virtual pointer protocol.
 
 ### Arch Linux
 
@@ -50,25 +50,25 @@ cd keydex-wayland-bin &&
 makepkg -si
 ```
 
-The AUR package installs `/usr/bin/keydex`. To enable the example reading mode and English and Chinese OCR settings, copy the example if you don't already have a configuration file.
+The AUR package installs `/usr/bin/keydex`. To enable the example reading mode and English and Chinese OCR settings, run `keydex config init` once on a fresh installation. If you already have a config, skip the first command. It refuses to overwrite existing files.
 
 ```sh
-cfg="${XDG_CONFIG_HOME:-$HOME/.config}/keydex/config.toml"
-test -e "$cfg" || install -Dm600 /usr/share/doc/keydex/examples/keydex.toml "$cfg"
+keydex config init
+keydex config check
 ```
 
 <details>
 <summary>GitHub binaries and building from source</summary>
 
-Download the binary and checksums from [GitHub Releases](https://github.com/command-z-z/keydex/releases/tag/v2.0.0-rc.1) in an empty directory.
+Download the binary and checksums from [GitHub Releases](https://github.com/command-z-z/keydex/releases/tag/v2.0.0) in an empty directory.
 
 ```sh
-base=https://github.com/command-z-z/keydex/releases/download/v2.0.0-rc.1
-curl -fLO "$base/keydex-2.0.0-rc.1-linux-x86_64.tar.gz" &&
+base=https://github.com/command-z-z/keydex/releases/download/v2.0.0
+curl -fLO "$base/keydex-2.0.0-linux-x86_64.tar.gz" &&
 curl -fLO "$base/SHA256SUMS" &&
 sha256sum --check --ignore-missing SHA256SUMS &&
-tar -xzf keydex-2.0.0-rc.1-linux-x86_64.tar.gz &&
-cd keydex-2.0.0-rc.1 &&
+tar -xzf keydex-2.0.0-linux-x86_64.tar.gz &&
+cd keydex-2.0.0 &&
 ./install.sh
 ```
 
@@ -77,7 +77,7 @@ Add `~/.local/bin` to your PATH. The installer preserves existing settings. To r
 To build from source, install Rust 1.92+, Cargo, pkg-config, a C toolchain and development libraries for Cairo, libxkbcommon, AT-SPI and GLib. Packaging also uses Python 3.
 
 ```sh
-git clone --branch v2.0.0-rc.1 https://github.com/command-z-z/keydex.git
+git clone --branch v2.0.0 https://github.com/command-z-z/keydex.git
 cd keydex
 cargo build --release --locked
 ./target/release/keydex doctor
@@ -144,7 +144,13 @@ Editing is opt-in. Try `keydex vim --edit --dry-run` first. Change a word with `
 
 ## Configuration
 
-The [sample TOML](examples/keydex.toml) uses `chi_sim+eng`. Without a config, OCR defaults to `eng`. Run `keydex config path` to locate the file, `keydex config check` to validate it and `keydex reload` to refresh a running daemon.
+Try these options for one session. The default bindings still work as before.
+
+- `keydex hints --alternate-hands` alternates hands within each multi-letter label on QWERTY. Set `alternate_hands = true` in `[hints]` to keep it. Choose at least two different letters per hand.
+- `keydex grid --no-subgrid --precise` takes two keys for the row and column, then lets you adjust the center with the arrow keys. Press Enter to click. Omit `--precise` to click on the second key. Set `subgrid = false` in `[grid]` to skip subdivision by default.
+- To start with a 2×2 grid and zoom into a 3×3 grid, replace `keys` in `[recursive_grid]` with `levels = [["qw", "as"], ["rty", "fgh", "vbn"]]`. Keydex repeats the last layout. Backspace goes back one level.
+
+The [sample TOML](examples/keydex.toml) uses `chi_sim+eng`. Without a config, OCR defaults to `eng`. Run `keydex config path` to locate the file, `keydex config check` to validate it and `keydex reload` to refresh a running daemon. Use a regular file you own, at most 1 MiB, with no group or other write access.
 
 The detailed [command reference](docs/usage.md), [pointer guide](docs/pointer.md), [Vim guide](docs/vim.md), [daemon guide](docs/daemon.md) and [test results](docs/performance.md) are in Chinese. Please [report issues](https://github.com/command-z-z/keydex/issues) with your compositor, Keydex version and steps to reproduce.
 

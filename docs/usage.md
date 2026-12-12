@@ -4,6 +4,10 @@
 
 ## 定位与鼠标动作
 
+`keydex hints --alternate-hands` 让同一标签中的字母交替使用左右手。配置 `[hints] alternate_hands = true` 可保持开启。按 QWERTY 划分，左手字母为 `QWERT ASDFG ZXCVB`，其余为右手，每边至少需要两个不同字母。目标较多时标签可能超过三个字母。`--reverse` 下所有标签长度相同。
+
+中文 OCR 搜索会在纯中文文字框内尽量定位匹配的字。例如按 `/` 再输入 `sz` 可在“系统设置”内定位“设置”。单框多字时按等宽估算，中英文混排时仍使用完整文字框。可用 `--precise` 在点击前确认和调整。
+
 标签、网格、二分与递归网格可用 Tab 切换，未检测到标签时会跳过标签模式。Backspace 删除一个字母或撤回一步，单按空格重置。假设目标标签是 `AS`，按下最后一个字母时决定动作。如果用 Enter 确认，按住同样的键再按 Enter 即可。
 
 | 按键 | 动作 | 对应的默认参数 |
@@ -54,7 +58,7 @@ keydex hints --strategy segment --capture-scope window --lang chi_sim+eng --prec
 
 ## 配置、常驻服务与宏
 
-`keydex config path` 显示配置位置，默认是 `~/.config/keydex/config.toml`。`keydex config check` 校验设置。文件须归当前用户所有，组和其他用户不可写。已有旧配置时，可从 [TOML 示例](../examples/keydex.toml) 按需合并设置。显式命令行参数优先于应用配置，应用配置优先于全局默认值。
+首次使用可运行 `keydex config init` 生成示例配置，已有文件不会被覆盖。`keydex config path` 显示配置位置，默认是 `~/.config/keydex/config.toml`。`keydex config check` 校验设置。须使用不超过 1 MiB 的普通文件，归当前用户所有，组和其他用户不可写。已有旧配置时，可从 [TOML 示例](../examples/keydex.toml) 按需合并设置。显式命令行参数优先于应用配置，应用配置优先于全局默认值。
 
 - `[hints]` 和 `[vim]` 可设识别语言、`capture_scope` 与 `min_confidence`。示例使用 `chi_sim+eng`，无配置时默认 `eng`。可将所需的 `.traineddata` 一起放在 `~/.local/share/keydex/tessdata/`。显式设置的 `TESSDATA_PREFIX` 优先。
 - `[theme]` 控制标签字体、字号与颜色。`[pointer]` 设置微调步长和移动时长，`[grid]` 和 `[recursive_grid]` 设置网格键位，`[scroll]` 可启用平滑滚动。用 `[apps."kitty".theme]` 等表按 Hyprland 窗口 class 或 Sway app_id 覆盖设置。
