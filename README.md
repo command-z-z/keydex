@@ -1,139 +1,148 @@
-# Keydex 2.0.0-rc.1
+<div align="center">
 
-这是面向 Hyprland 和 Sway 的候选版本。用键盘搜按钮、点链接、滚动和拖动，也能用 Vim 键位选择屏幕文字。首次使用可先按 **Super + .**，输入标签后用方向键微调，按 Enter 点击。
+# Keydex
 
-![Keydex 在 Hyprland 上为 GTK 计算器测试窗口的 20 个按钮分配字母标签](docs/hints.png)
+**用键盘点击按钮、拖动窗口内容、选取屏幕文字。**
 
-按下 **Super + I** 后松开，等标签出现。图中输入 `g` 就能点数字 7，依次按 `k`、`s` 能点数字 4。标签显示为大写，输入时无需 Shift。输完第一个字母，不匹配的标签会消失。
+[![Release candidate](https://img.shields.io/badge/release-v2.0.0--rc.1-23516d?style=flat-square)](https://github.com/command-z-z/keydex/releases/tag/v2.0.0-rc.1)
+[![Arch Linux](https://img.shields.io/badge/AUR-keydex--wayland--bin-1793d1?style=flat-square)](https://aur.archlinux.org/packages/keydex-wayland-bin)
+[![License](https://img.shields.io/badge/license-MIT-237759?style=flat-square)](LICENSE)
 
-Keydex 是 [Neru](https://github.com/y3owk1n/neru) 桌面导航功能的 Rust 移植，日常使用无需 Neru 或 Go。参阅[版本说明](CHANGELOG.md)和[移植范围与测试](docs/porting.md)。
+简体中文 · [English](README.en.md) · [安装](#安装) · [快捷键](#快捷键) · [操作手册](docs/usage.md)
 
-## 安装与试用
+</div>
 
-需要 Linux Wayland、`hyprctl` 或 `swaymsg`，合成器需支持 layer-shell 和虚拟指针。Arch Linux 上的基础运行库包括 `cairo`、`libxkbcommon`、`at-spi2-core`、`glib2`。可按用途添加以下依赖。
+Keydex 是用 Rust 写的 Wayland 键盘导航工具，支持 **Hyprland 和 Sway**。在任意应用中按下 <kbd>Super</kbd> + <kbd>I</kbd>，松开后输入目标旁的字母，就能点击它。
 
-| 用途 | Arch Linux 软件包 |
-| --- | --- |
-| 轮廓识别和截图 | `grim` |
-| 识别中文、英文屏幕文字 | `grim`、`tesseract`、`tesseract-data-chi_sim`、`tesseract-data-eng` |
-| Vim 复制、粘贴 | `wl-clipboard` |
-| 编辑应用内文本 | `wtype`，应用还需提供 AT-SPI 可编辑文本接口 |
+![Keydex Hints 为计算器的二十个按钮分配字母标签，数字 7 标为 G，数字 4 标为 KS](docs/hints.png)
 
-**从二进制包安装**时，在存放压缩包的目录运行以下命令。
+图中按 `g` 就能点 **7**，依次按 `k`、`s` 就能点 **4**。不用按 Shift。想先确认位置，用 <kbd>Super</kbd> + <kbd>.</kbd> 打开精调，输入标签后用方向键移动准星，按 Enter 点击。
+
+## 五种模式
+
+**Hints 标签**优先读取前台窗口的无障碍控件。按 `/` 输入名称、拼音或首字母，例如用 `sz` 找到“设置”。自绘界面可以结合本地 OCR 和图标轮廓定位。画布里没有标签时，下面三种网格与分区方式仍可使用。
+
+| Grid · 网格 | Recursive Grid · 递归网格 |
+| :---: | :---: |
+| [![网格内每格都有行列字母，右下方的 Save 在 JK 格内](docs/grid.png)](docs/grid.png) | [![递归网格把当前区域划分成九格](docs/recursive-grid.png)](docs/recursive-grid.png) |
+| 按 `j k` 选中图中 Save 所在的大格，再按 `k` 选下方中间的小格。 | 按 `r t y`、`f g h`、`v b n` 对应的键逐层缩小范围。 |
+| **Bisect · 二分定位** | **Vim · 屏幕文字** |
+| [![二分定位的准星落在 Save 按钮上](docs/bisect.png)](docs/bisect.png) | [![Vim 选中了笔记中的一行文字](docs/vim.png)](docs/vim.png) |
+| `h j k l` 保留左、下、上、右半区，`y u b n` 选择四角。按 Enter 确认。 | 按 `/` 搜索，`v` 开始选择，`hjkl` 移动，`y` 复制。 |
+
+## 安装
+
+当前发布的是 **v2.0.0-rc.1 候选版**。预编译包面向 Linux x86_64，需 glibc 2.39 或更新版本。桌面需提供 `hyprctl` 或 `swaymsg`、layer-shell 和虚拟指针协议。
+
+### Arch Linux · AUR
+
+使用 [`keydex-wayland-bin`](https://aur.archlinux.org/packages/keydex-wayland-bin) 安装预编译版。`keydex-bin` 是另一款密码管理器，两者都使用 `keydex` 命令。已有该程序时请先核对包名和冲突提示。
 
 ```sh
-tar -xzf "keydex-2.0.0-rc.1-linux-$(uname -m).tar.gz"
-cd keydex-2.0.0-rc.1
+paru -S keydex-wayland-bin
+```
+
+也可以用 `yay -S keydex-wayland-bin`。AUR 将程序安装到 `/usr/bin/keydex`。需要阅读模式或中英文识别示例时，运行下面的命令，已有配置会保留。
+
+```sh
+cfg="${XDG_CONFIG_HOME:-$HOME/.config}/keydex/config.toml"
+test -e "$cfg" || install -Dm600 /usr/share/doc/keydex/examples/keydex.toml "$cfg"
+```
+
+<details>
+<summary>下载 GitHub 安装包或从源码构建</summary>
+
+从 [GitHub Releases](https://github.com/command-z-z/keydex/releases/tag/v2.0.0-rc.1) 下载二进制包和校验文件。在同一空目录中执行以下命令。
+
+```sh
+base=https://github.com/command-z-z/keydex/releases/download/v2.0.0-rc.1
+curl -fLO "$base/keydex-2.0.0-rc.1-linux-x86_64.tar.gz" &&
+curl -fLO "$base/SHA256SUMS" &&
+sha256sum --check --ignore-missing SHA256SUMS &&
+tar -xzf keydex-2.0.0-rc.1-linux-x86_64.tar.gz &&
+cd keydex-2.0.0-rc.1 &&
 ./install.sh
 ```
 
-安装脚本校验包内文件及已有配置，将程序装到 `~/.local/bin/keydex`，仅在配置不存在时写入示例。升级前请备份自己的 TOML 和快捷键配置。脚本会保留上一份不同的可执行文件，可在解压目录运行 `./install.sh --rollback` 回退程序，再恢复相应配置。若已启用用户服务，升级或回退后运行 `systemctl --user restart keydex.service`。
+安装脚本使用 `~/.local/bin/keydex`，请确保该目录在 PATH 中。首次安装会写入示例配置，升级保留已有配置。要回退程序，在解压目录执行 `./install.sh --rollback`，再恢复与旧版匹配的配置。已启用服务时需重启。
 
-**从源码构建**需要 Rust 1.92 或更新版本、Cargo、pkg-config 和上述基础库的开发文件。在仓库根目录执行 `cargo build --release --locked`，即可直接运行 `./target/release/keydex`。需要安装包时运行 `./scripts/package.sh`，在 `dist/` 下得到二进制包、源码包和 `SHA256SUMS`。
+从源码构建需要 Rust 1.92+、Cargo、pkg-config、C 编译工具链，以及 Cairo、libxkbcommon、AT-SPI 和 GLib 开发库。打包脚本另需 Python 3。
 
-**第一次试用**建议在图形会话的终端运行以下命令。下文假设 `~/.local/bin` 已在 PATH 中。
+```sh
+git clone --branch v2.0.0-rc.1 https://github.com/command-z-z/keydex.git
+cd keydex
+cargo build --release --locked
+./target/release/keydex doctor
+```
+
+</details>
+
+**可选依赖**按需安装。网格、递归网格和二分定位都可以独立使用。
+
+| 功能 | Arch Linux 软件包 |
+| --- | --- |
+| 轮廓识别与截图 | `grim` |
+| 中英文 OCR 与 Vim 文字识别 | `grim`、`tesseract`、`tesseract-data-chi_sim`、`tesseract-data-eng` |
+| Vim 复制与粘贴 | `wl-clipboard` |
+| 编辑应用内文字 | `wtype`，应用需提供可编辑的 AT-SPI 文本接口 |
+
+## 第一次使用
+
+在图形会话的终端中运行以下命令。
 
 ```sh
 keydex doctor
 keydex grid --dry-run
 ```
 
-网格出现后依次按 `a a g`，终端会输出目标坐标。按 Esc 取消。加上 `--dry-run` 会显示 `PREVIEW`，只输出选择结果或操作计划，不点击、不输入、不改变剪贴板，也不执行自定义命令。预览文字模式仍会识别屏幕，终端输出可能含有敏感文字。
+依次按 `a a g`，终端会打印目标坐标，不会点击。按 Esc 取消。接着把需要的快捷键加进桌面配置，安装程序不会改动你的按键。
+
+- **Hyprland** 使用 Lua 配置时，从 [hyprland.lua](examples/hyprland.lua) 复制需要的绑定。AUR 用户请用 `/usr/share/doc/keydex/examples/hyprland.lua`，其中已设置 `/usr/bin/keydex`。保存后运行 `hyprctl reload` 和 `hyprctl configerrors`。
+- **Sway** 在配置中加入 `bindsym Mod4+i exec keydex toggle hints`，然后运行 `swaymsg reload`。其他快捷键也可按下表设置。注意检查已有绑定。
+- **可选常驻服务**使同一快捷键可关闭当前模式，另一组快捷键可直接切换。AUR 已提供用户服务，在图形会话中运行 `systemctl --user enable --now keydex.service`。若提示缺少会话变量或使用手动安装版，见[服务配置](docs/daemon.md)。
+
+从手动安装切换到 AUR 时，用 `type -a keydex` 和 `systemctl --user cat keydex.service` 核对实际路径。用户目录中的程序和服务文件可能仍会优先加载。
 
 ## 快捷键
 
-把 [Hyprland Lua 示例](examples/hyprland.lua) 中需要的绑定加入配置，已有同名绑定时更新原行。Sway 可绑定同一组命令。若已将 Caps Lock 映射成 Super，也可以使用 Caps Lock。通过快捷键唤起能保留目标应用的前台焦点。
+下表与 [Hyprland 示例](examples/hyprland.lua) 一一对应。`Super` 通常是 Windows 键，已将 Caps Lock 映射到 Super 的用户也可以按 Caps Lock。示例用 `keydex toggle …` 启动，下表列出可直接执行的命令。
 
-下表列出示例绑定及对应的独立命令。示例在模式名前加了 `toggle`。服务在线时再按同一组快捷键可关闭，按另一组可直接切换。切换会取消当前任务和宏的剩余步骤。服务离线时仍能启动模式，按 Esc 退出。
-
-| 快捷键 | 独立命令 | 如何操作 |
+| 快捷键 | 用途 | 独立命令 |
 | --- | --- | --- |
-| Super + I | `keydex hints` | 输入目标旁的 1 至 3 个字母 |
-| Super + Shift + I | `keydex grid` | 输入大格的行、列字母，再在九宫格内选一个位置。也可按 Enter 选大格中心 |
-| Super + Ctrl + I | `keydex bisect` | 用 `h j k l` 保留左、下、上、右半区，或用 `y u b n` 选左上、右上、左下、右下。Enter 确认 |
-| Super + Alt + I | `keydex recursive_grid` | 用 `rty`、`fgh`、`vbn` 对应九宫格三行，逐次缩小选区，Enter 确认 |
-| Super + . | `keydex hints --precise` | 选标签后微调点击位置，再按 Enter |
-| Super + Ctrl + / | `keydex hints --strategy segment --precise` | 同时找文字和图标，可微调 |
-| Super + / | `keydex hints --search` | 按名称、拼音或首字母找控件 |
-| Super + Shift + S | `keydex hints --repeat` | 每次选中后重新扫描，Esc 结束 |
-| Super + Shift + D | `keydex grid --action drag` | 依次选起点和终点，按住左键拖动 |
-| Super + Shift + B | `keydex grid --action box_select` | 依次选矩形两角，应用需支持框选 |
-| Super + O | `keydex scroll` | 在当前指针位置滚动 |
-| Super + Shift + V | `keydex vim` | 在识别出的文字上移动、选取、复制 |
-| Super + Alt + V | `keydex vim --edit` | 在可验证的文本框内修改文字 |
-| Super + Ctrl + V | `keydex vim --edit --repeat` | 修改后重新识别，继续编辑 |
-| Super + P | `keydex monitor` | 输入显示器标签，指针移到该屏中心，不点击 |
-| Super + Shift + R | `keydex mode read` | 使用示例配置中的阅读模式 |
+| `Super+I` | 输入标签点击 | `keydex hints` |
+| `Super+.` | 选标签，方向键微调，Enter 确认 | `keydex hints --precise` |
+| `Super+/` | 搜索名称、拼音或首字母 | `keydex hints --search` |
+| `Super+Ctrl+/` | 同时定位文字和图标，确认后点击 | `keydex hints --strategy segment --precise` |
+| `Super+Shift+S` | 连续选择，Esc 退出 | `keydex hints --repeat` |
+| `Super+Shift+I` | 网格 | `keydex grid` |
+| `Super+Alt+I` | 递归网格 | `keydex recursive_grid` |
+| `Super+Ctrl+I` | 二分定位 | `keydex bisect` |
+| `Super+Shift+D` | 依次选择起点和终点，拖动 | `keydex grid --action drag` |
+| `Super+Shift+B` | 选择矩形对角，框选 | `keydex grid --action box_select` |
+| `Super+O` | 在指针处滚动，`j/k` 下移或上移 | `keydex scroll` |
+| `Super+Shift+V` | 选择与复制文字 | `keydex vim` |
+| `Super+Alt+V` | 编辑一次 | `keydex vim --edit` |
+| `Super+Ctrl+V` | 连续编辑，完成后重读 | `keydex vim --edit --repeat` |
+| `Super+P` | 选显示器，指针移到该屏中心 | `keydex monitor` |
+| `Super+Shift+R` | 使用示例中的 `[modes.read]` | `keydex mode read` |
 
-## 定位与鼠标动作
+### 怎么右击、双击或只移动鼠标？
 
-标签、网格、二分与递归网格可用 Tab 切换，未检测到标签时会跳过标签模式。Backspace 删除一个字母或撤回一步，单按空格重置。假设目标标签是 `AS`，按下最后一个字母时决定动作。如果用 Enter 确认，按住同样的键再按 Enter 即可。
+假设标签是 `AS`。在普通定位下，直接输入 `as` 是左击。**选中目标时按住** Shift 右击、Ctrl 中击、Alt 双击、空格只移动。精调模式下，在最后按 Enter 时按住对应键。松开修饰键前可按 Esc 取消。
 
-| 按键 | 动作 | 对应的默认参数 |
-| --- | --- | --- |
-| 直接输入 `as` | 左键单击 | `--action left_click` |
-| 按住 Shift 输入 `as` | 右键单击 | `--action right_click` |
-| 按住 Ctrl 输入 `as` | 中键单击 | `--action middle_click` |
-| 按住 Alt 输入 `as` | 双击 | `--action double_click` |
-| 按住空格输入 `as` | 只移动指针 | `--action move_mouse` |
+要向应用发送 **Ctrl + 左键**，先轻按 F2，再输入标签。F3 和 F4 分别预选 Shift + 左键、Alt + 左键。再按同一个功能键取消预选。详见[鼠标与网格](docs/pointer.md)。
 
-松开修饰键后才执行，松开前仍可按 Esc 取消。要给应用发送 **Ctrl + 左键**，先按 F2，再直接输入标签。F3 对应 Shift + 左键，F4 对应 Alt + 左键。再按同一个功能键可以取消预选。
+### 怎么复制或修改文字？
 
-**需要微调时**，用 Super + . 启动，或在普通定位时按 `.` 打开微调。选完目标，看到 `FINE` 和坐标后用方向键移动，Tab 吸附最近的候选，Enter 确认。Backspace 回到选点，Esc 取消。微调时以最后一次 Enter 时按住的修饰键决定鼠标动作。详见[鼠标动作与网格配置](docs/pointer.md)。
+在 Vim 模式按 `/` 搜索，Enter 跳转，`yiw` 复制当前词，`yy` 复制整行。按 Ctrl + L 重读，Ctrl + D 或 Ctrl + U 滚动后重读。OCR 识别屏幕可见内容，结果可能有误。
 
-拖动时按 `START` 和 `END` 提示选两个点，选完终点才会按下鼠标。可先用 `keydex grid --action drag --dry-run` 练习。用 `--smooth-ms 350` 调整移动时长。单点平滑移动需要 Hyprland 提供指针起始坐标。
+**编辑默认关闭**。用 `keydex vim --edit --dry-run` 练习。`ciw` 改写当前词，`:s/cat/dog/g` 预览当前行的字面替换，Enter 提交。`x` 和 `dd` 会直接删除。无法核对焦点、文字或选区时会停止写入，光标或选区仍可能变化。详见 [Vim 手册](docs/vim.md)。
 
-### 找不到按钮时
+## 配置与文档
 
-在标签模式按 `/`，输入 `shezhi` 或 `sz` 搜索“设置”。Tab、向右或向下切换到下一项，向左或向上返回上一项，Enter 选中。搜索时空格用于输入，Esc 返回标签。
+[配置示例](examples/keydex.toml) 默认使用 `chi_sim+eng`。没有配置文件时，默认语言为 `eng`。用 `keydex config path` 查看配置位置，修改后运行 `keydex config check`。常驻服务运行时再执行 `keydex reload`。
 
-搜索覆盖本次检测得到的全部可见目标，再按相关度显示最多 512 项。精确匹配优先，随后考虑拼音、前缀、词首、首字母和子串。手动切换到某项后继续输入，只要该项仍在结果中就保持选中。`--search` 打开搜索，`--text` 先过滤再分配标签。
+- [操作与命令参考](docs/usage.md) · [常驻服务、宏与事件](docs/daemon.md) · [更新记录](CHANGELOG.md)
+- [移植范围与测试](docs/porting.md) · [搜索基准](docs/performance.md) · [提交问题](https://github.com/command-z-z/keydex/issues)
 
-```sh
-keydex hints --search sz
-keydex hints --role button --text 保存 --dump
-keydex hints --strategy segment --capture-scope window --lang chi_sim+eng --precise --dry-run
-```
-
-| `--strategy` | 适用场景 |
-| --- | --- |
-| `auto` | 默认先读前台窗口 AT-SPI 控件。普通定位无结果时尝试轮廓，再回退到网格。搜索缺少可用名称时可能启动 OCR |
-| `axtree` | 只读无障碍树，无需截图。可用 `--role button` 等筛选控件 |
-| `contour` | 识别边缘和图标。轮廓没有名称，进入文字搜索可能触发 OCR |
-| `vision` | 识别画面中的文字。适合自绘界面 |
-| `segment` | 在同一张截图里找文字和轮廓，保留没有文字的图标，去掉包围文字的重复边框 |
-
-视觉识别和 Vim 默认截取前台窗口在当前显示器内的区域，没有前台窗口时使用当前显示器。`--capture-scope window` 要求有前台窗口，`--capture-scope screen` 可找窗口外的菜单。截取的是屏幕上实际可见的区域，可能包含遮挡物。用 `--min-confidence 60` 可过滤低置信度文字，范围为 0 至 100，默认 35。OCR 期间可按 Esc 取消。
-
-标签模式按 F5 或 Ctrl + R 刷新实时目标。`--refresh-ms 1500` 可在空闲时定期刷新，间隔至少 500 毫秒，0 关闭。`--repeat` 或 `-r` 在操作后重新扫描，`--once` 可临时关闭标签模式的连续选取。
-
-### 滚动与文字
-
-先按住空格选码，把指针移到要滚动的区域，再按 Super + O。`j` 向下，`k` 向上，`h`、`l` 左右滚动。支持方向键和长按。`3j` 向下三格，`d`、`u` 分别向下、向上滚六格，`gg`、`G` 分别向上、向下滚 100 格，实际距离取决于应用。
-
-**复制文字**时按 Super + Shift + V，等 OCR 完成。按 `/` 输入搜索词，Enter 跳到结果，`n` 找下一处。也可按 `s` 输入词标签。用 `yiw` 复制当前词，`yy` 复制一行，或用 `v` 选择、`hjkl` 移动、`y` 复制。Vim 使用文字快照。按 F5 或 Ctrl + L 重新识别，Ctrl + D 或 Ctrl + U 向下或向上滚动并重读。
-
-**编辑默认关闭**。可先运行 `keydex vim --edit --dry-run` 练习。开启编辑后，`ciw` 改写当前词，输入后按 Enter 确认。在普通状态下输入 `:s/cat/dog/g` 可预览当前行内的全部字面替换，Enter 提交，Esc 取消。`x`、`dd` 等删除命令会直接执行。默认完成一次后退出。Super + Ctrl + V 开启连续编辑，操作后重新识别，可用 `.` 重复上次支持的修改。Keydex 需通过 AT-SPI 核对文本框、焦点和实际文字。验证失败时会停止写入，焦点、插入点或选区可能已改变。密码框和终端不在支持范围内。使用前请阅读 [Vim 移动、块选和编辑说明](docs/vim.md)。
-
-## 配置、常驻服务与宏
-
-`keydex config path` 显示配置位置，默认是 `~/.config/keydex/config.toml`。`keydex config check` 校验设置。文件须归当前用户所有，组和其他用户不可写。已有旧配置时，可从 [TOML 示例](examples/keydex.toml) 按需合并设置。显式命令行参数优先于应用配置，应用配置优先于全局默认值。
-
-- `[hints]` 和 `[vim]` 可设识别语言、`capture_scope` 与 `min_confidence`。示例使用 `chi_sim+eng`，无配置时默认 `eng`。可将所需的 `.traineddata` 一起放在 `~/.local/share/keydex/tessdata/`。显式设置的 `TESSDATA_PREFIX` 优先。
-- `[theme]` 控制标签字体、字号与颜色。`[pointer]` 设置微调步长和移动时长，`[grid]` 和 `[recursive_grid]` 设置网格键位，`[scroll]` 可启用平滑滚动。用 `[apps."kitty".theme]` 等表按 Hyprland 窗口 class 或 Sway app_id 覆盖设置。
-- `[modes.read]` 定义阅读模式。`hjkl` 滚动，`f`、`r`、`m` 在指针位置执行左、右、中键单击，`F` 双击，`t` 三击，`c`、`s`、`a` 为 Ctrl、Shift、Alt 加左键。也可把单个字母或数字绑定到程序参数数组，如 `z = ["kitty", "--title", "Work"]`。按键会启动该程序，请只使用信任的配置。
-
-在图形会话中运行 `keydex daemon`，另开终端用 `keydex status` 查看状态和最近一次交互错误。修改配置后执行 `keydex config check && keydex reload`。可在模式运行期间查询 `keydex query app`、`keydex query window`，Hyprland 还支持 `keydex query cursor`。
-
-示例宏 `keydex macro point_read` 先通过网格移动指针，再进入滚动模式。用 `keydex cancel` 取消当前任务，`keydex stop` 结束服务。自动启动、事件筛选、可选的 `[hooks]` 命令和宏语法见[服务说明](docs/daemon.md)。
-
-## 导出与导入目标
-
-`--dump` 输出 JSON，不打开覆盖层。`keydex monitor --dump` 列出各屏幕及标签，`keydex vim --dump` 输出 `words` 数组。独立命令可通过 `--targets -` 从标准输入读取目标。矩形使用桌面全局逻辑像素，`x`、`y` 是左上角坐标。
-
-```sh
-printf '%s\n' '{"hints":[{"x":100,"y":100,"width":136,"height":36,"title":"设置","role":"button"}]}' \
-  | keydex hints --targets - --dry-run
-```
-
-标签模式会忽略中心在当前显示器之外的目标。用 `--alphabet asdfghjkl` 修改字母表，`--reverse` 生成等长短码并优先改变首字母。最多显示 512 个标签，也受字母表三次方容量限制。静态目标不能刷新，Vim 编辑仅接受实时画面。
+Keydex 以 [Neru](https://github.com/y3owk1n/neru) 的桌面导航功能为起点，使用 Rust 实现，运行时无需安装 Neru 或 Go。项目采用 [MIT 许可证](LICENSE)，保留 [Neru 的版权声明](LICENSE-NERU)。

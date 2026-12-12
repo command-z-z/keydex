@@ -28,6 +28,7 @@ cargo clippy --locked --all-targets -- -D warnings
 cargo test --locked
 cargo build --release --locked
 tests/daemon-smoke.sh target/release/keydex
+python3 tests/readme.py
 python3 tests/detection.py target/release/keydex
 python3 tests/perf.py target/release/keydex
 ./scripts/package.sh
