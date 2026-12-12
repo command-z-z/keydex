@@ -42,7 +42,15 @@ Keydex 是用 Rust 写的 Wayland 键盘导航工具，支持 **Hyprland 和 Swa
 paru -S keydex-wayland-bin
 ```
 
-也可以用 `yay -S keydex-wayland-bin`。AUR 将程序安装到 `/usr/bin/keydex`。需要阅读模式或中英文识别示例时，运行下面的命令，已有配置会保留。
+也可以用 `yay -S keydex-wayland-bin`。已安装 `git` 和 `base-devel` 的用户也可以直接从 AUR 获取配方。新包暂时搜不到时，可以用这个方法。
+
+```sh
+git clone https://aur.archlinux.org/keydex-wayland-bin.git &&
+cd keydex-wayland-bin &&
+makepkg -si
+```
+
+AUR 将程序安装到 `/usr/bin/keydex`。需要阅读模式或中英文识别示例时，运行下面的命令，已有配置会保留。
 
 ```sh
 cfg="${XDG_CONFIG_HOME:-$HOME/.config}/keydex/config.toml"

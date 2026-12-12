@@ -42,6 +42,14 @@ paru -S keydex-wayland-bin
 
 Alternatively, use `yay -S keydex-wayland-bin`. Check the [AUR package name](https://aur.archlinux.org/packages/keydex-wayland-bin) carefully. The unrelated `keydex-bin` password manager also installs a command named `keydex`.
 
+With `git` and `base-devel` installed, you can also fetch the recipe directly. This works even while a new package is waiting to appear in search results.
+
+```sh
+git clone https://aur.archlinux.org/keydex-wayland-bin.git &&
+cd keydex-wayland-bin &&
+makepkg -si
+```
+
 The AUR package installs `/usr/bin/keydex`. To enable the example reading mode and English and Chinese OCR settings, copy the example if you don't already have a configuration file.
 
 ```sh
