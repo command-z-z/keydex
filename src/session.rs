@@ -1,4 +1,8 @@
+mod grid;
+mod hints;
 use anyhow::Result;
+pub use grid::GridKeys;
+use hints::{Hints, Query};
 
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
 pub struct Point {
@@ -23,6 +27,8 @@ pub enum Key {
     Symbol(char),
     Ctrl(char),
     Refresh,
+    Function(u8),
+    HeldArrow(char),
     Arrow(char),
     Backspace,
     Escape,
@@ -171,42 +177,6 @@ pub fn labels(alphabet: &str, count: usize, reverse: bool) -> Result<Vec<String>
     Ok(result)
 }
 
-fn grid(region: Rect, sub: bool, keys: &[u8; 9]) -> Vec<Badge> {
-    let n = if sub { 3 } else { 9 };
-    let mut badges = Vec::with_capacity((n * n) as usize);
-    for row in 0..n {
-        for col in 0..n {
-            let x = col * region.w / n;
-            let y = row * region.h / n;
-            let w = (col + 1) * region.w / n - x;
-            let h = (row + 1) * region.h / n - y;
-            if w == 0 || h == 0 {
-                continue;
-            }
-            let rect = Rect {
-                x: region.x + x as i32,
-                y: region.y + y as i32,
-                w,
-                h,
-            };
-            let label = if sub {
-                char::from(keys[(row * n + col) as usize]).to_string()
-            } else {
-                format!(
-                    "{}{}",
-                    keys[row as usize] as char, keys[col as usize] as char
-                )
-            };
-            badges.push(Badge {
-                label,
-                rect,
-                typed: 0,
-            });
-        }
-    }
-    badges
-}
-
 #[derive(Debug, Clone, serde::Deserialize)]
 pub struct Target {
     #[serde(flatten)]
@@ -217,18 +187,12 @@ pub struct Target {
     pub role: String,
 }
 
-#[derive(Default)]
-struct Query {
-    pattern: String,
-    selected: usize,
-}
-
 pub struct Session {
-    names: std::collections::HashMap<String, (crate::search::Index, String)>,
     query: Option<Query>,
     mode: Mode,
     screen: Rect,
-    hints: Vec<Badge>,
+    hints: Hints,
+    grid_keys: GridKeys,
     prefix: String,
     history: Vec<(Rect, String)>,
 }
@@ -244,34 +208,11 @@ impl Session {
     ) -> Result<Self> {
         anyhow::ensure!(w > 0 && h > 0, "empty output");
         let screen = Rect { x: 0, y: 0, w, h };
-        let mut targets: Vec<_> = rects.into_iter().filter_map(|r| r.clip(screen)).collect();
-        targets.sort_unstable_by_key(|r| (r.y, r.x, r.w, r.h));
-        let mut unique: Vec<Rect> = Vec::new();
-        let limit = 512.min(alphabet_keys(alphabet)?.len().pow(3));
-        for rect in targets {
-            let c = rect.center();
-            if unique.iter().all(|r| {
-                let p = r.center();
-                p.x.abs_diff(c.x) > 2 || p.y.abs_diff(c.y) > 2
-            }) {
-                unique.push(rect);
-                if unique.len() == limit {
-                    break;
-                }
-            }
-        }
-        let codes = labels(alphabet, unique.len(), reverse)?;
-        let hints = unique
-            .into_iter()
-            .zip(codes)
-            .map(|(rect, label)| Badge {
-                rect,
-                label,
-                typed: 0,
-            })
-            .collect();
+        let hints = Hints::new(screen, rects, alphabet, reverse)?;
+        let grid_keys = crate::config::style().grid.clone();
+        grid_keys.check()?;
         Ok(Self {
-            names: Default::default(),
+            grid_keys,
             query: None,
             mode,
             screen,
@@ -282,41 +223,29 @@ impl Session {
     }
 
     pub fn describe(&mut self, targets: Vec<Target>) {
-        let mut by_rect = std::collections::HashMap::new();
-        for t in targets {
-            if let Some(r) = t.rect.clip(self.screen) {
-                by_rect.entry(r).or_insert(t);
-            }
-        }
-        for badge in &self.hints {
-            if let Some(t) = by_rect.remove(&badge.rect) {
-                self.names.insert(
-                    badge.label.clone(),
-                    (crate::search::Index::new(t.text), t.role),
-                );
-            }
-        }
+        self.hints.describe(self.screen, targets);
     }
 
     pub fn description(&self, label: &str) -> (&str, &str) {
-        self.names.get(label).map_or(("", ""), |(index, role)| {
-            (index.text.as_str(), role.as_str())
-        })
+        self.hints.description(label, self.query.as_ref())
     }
 
     pub fn can_search(&self) -> bool {
-        self.names.values().any(|(name, _)| !name.text.is_empty())
+        self.hints.can_search()
     }
 
     pub fn start_search(&mut self, pattern: String) {
         self.prefix.clear();
-        self.query = Some(Query {
-            pattern,
-            selected: 0,
-        });
+        self.query = Some(self.hints.search(pattern));
     }
     pub fn query(&self) -> Option<&str> {
         self.query.as_ref().map(|q| q.pattern.as_str())
+    }
+    pub fn bounds(&self) -> Rect {
+        self.screen
+    }
+    pub fn snap(&self, p: Point) -> Option<Point> {
+        self.hints.nearest(p, self.query.as_ref())
     }
     pub fn is_hints(&self) -> bool {
         self.mode == Mode::Hints
@@ -325,33 +254,20 @@ impl Session {
         self.is_hints() && self.query.is_none() && self.prefix.is_empty()
     }
 
-    fn results(&self) -> impl Iterator<Item = &Badge> {
-        let query = self.query().unwrap_or_default();
-        self.hints.iter().filter(move |b| {
-            query.is_empty()
-                || self
-                    .names
-                    .get(&b.label)
-                    .is_some_and(|(index, _)| index.matches(query))
-        })
-    }
-
     fn search_key(&mut self, key: Key) -> Outcome {
-        let count = self.results().count();
         let q = self.query.as_mut().unwrap();
         match key {
             Key::Escape => self.query = None,
-            Key::Tab | Key::Arrow('j' | 'l') if count > 0 => q.selected = (q.selected + 1) % count,
-            Key::Arrow('h' | 'k') if count > 0 => q.selected = (q.selected + count - 1) % count,
+            Key::Tab | Key::Arrow('j' | 'l') => q.cycle(false),
+            Key::Arrow('h' | 'k') => q.cycle(true),
             Key::Enter => {
-                let selected = q.selected;
-                if let Some(b) = self.results().nth(selected) {
-                    return Outcome::Select(b.rect.center());
+                if let Some(r) = q.selected_rect(&self.hints) {
+                    return Outcome::Select(r.center());
                 }
             }
             Key::Backspace => {
                 q.pattern.pop();
-                q.selected = 0;
+                q.update(&self.hints);
             }
             _ => {
                 let c = match key {
@@ -362,7 +278,7 @@ impl Session {
                 };
                 if q.pattern.len() < 256 {
                     q.pattern.push(c);
-                    q.selected = 0;
+                    q.update(&self.hints);
                 }
             }
         }
@@ -377,8 +293,7 @@ impl Session {
         if (self.screen.w, self.screen.h) == (w, h) || w == 0 || h == 0 {
             return;
         }
-        for badge in &mut self.hints {
-            let r = &mut badge.rect;
+        for r in self.hints.rects() {
             r.x = (i64::from(r.x) * i64::from(w) / i64::from(self.screen.w)) as i32;
             r.y = (i64::from(r.y) * i64::from(h) / i64::from(self.screen.h)) as i32;
             r.w = ((u64::from(r.w) * u64::from(w) / u64::from(self.screen.w)) as u32).max(1);
@@ -392,16 +307,18 @@ impl Session {
 
     fn badges(&self) -> Vec<Badge> {
         match self.mode {
-            Mode::Hints => self.hints.clone(),
-            Mode::Grid => grid(self.region(), !self.history.is_empty(), b"ASDFGHJKL"),
-            Mode::RecursiveGrid => grid(self.region(), true, b"RTYFGHVBN"),
+            Mode::Hints => self.hints.badges(None),
+            Mode::Grid | Mode::RecursiveGrid => {
+                self.grid_keys
+                    .cells(self.region(), self.mode, !self.history.is_empty())
+            }
             Mode::Bisect => vec![],
         }
     }
 
     pub fn view(&self) -> View {
         if let Some(q) = &self.query {
-            let badges: Vec<_> = self.results().cloned().collect();
+            let badges = self.hints.badges(Some(q));
             let cursor = badges.get(q.selected).map(|b| b.rect);
             let position = if cursor.is_some() { q.selected + 1 } else { 0 };
             return View {
@@ -422,10 +339,8 @@ impl Session {
         }
         let status = match self.mode {
             Mode::Hints => format!("HINTS   {} targets   /: search   F5: refresh", badges.len()),
-            Mode::Grid if self.history.is_empty() => "GRID   Row + column".to_owned(),
-            Mode::Grid => "GRID   A S D / F G H / J K L   Enter: center".to_owned(),
-            Mode::RecursiveGrid => {
-                "ZOOM   R T Y / F G H / V B N   Enter: select   Space: reset".to_owned()
+            Mode::Grid | Mode::RecursiveGrid => {
+                self.grid_keys.status(self.mode, !self.history.is_empty())
             }
             Mode::Bisect => "BISECT   H J K L / Y U B N   Enter: select   Space: reset".to_owned(),
         };

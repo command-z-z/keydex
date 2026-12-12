@@ -57,6 +57,9 @@ trait Ui {
     fn expiry(&self) -> Option<Self::Selection> {
         None
     }
+    fn repeat_arrows(&self) -> bool {
+        false
+    }
     fn repeat_movement(&self) -> bool {
         false
     }
@@ -67,6 +70,23 @@ trait Ui {
         Ok(false)
     }
     fn resize(&mut self, _w: u32, _h: u32) {}
+}
+
+// A refresh replaces the layer, not the user's choice of confirmation or click.
+// A latched modifier applies to one completed selection, including in --repeat.
+#[derive(Clone, Copy)]
+pub struct SelectionOptions {
+    precise: bool,
+    latched: Option<Action>,
+}
+
+impl SelectionOptions {
+    pub fn new(precise: bool) -> Self {
+        Self {
+            precise: precise || crate::config::style().precise,
+            latched: None,
+        }
+    }
 }
 
 pub enum Choice {
@@ -92,6 +112,10 @@ struct Navigation<'a> {
 
 impl Ui for Navigation<'_> {
     type Selection = Choice;
+    fn repeat_arrows(&self) -> bool {
+        !self.loading()
+            && (self.controls.session.query().is_none() || self.controls.adjusting.is_some())
+    }
     fn view(&self, _: &str) -> View {
         if self.loading() {
             let query = self.controls.session.query().unwrap_or_default();
@@ -128,7 +152,7 @@ impl Ui for Navigation<'_> {
                 {
                     self.controls.session.on_key(key);
                 }
-                Input::Modifiers(_) => {
+                Input::Modifiers(_) | Input::Press(Key::Symbol('.') | Key::Function(_)) => {
                     let _ = self.controls.handle(input);
                 }
                 _ => {}
@@ -147,6 +171,7 @@ impl Ui for Navigation<'_> {
         if self.allow_scan
             && self.initial_hints
             && self.controls.from.is_none()
+            && self.controls.adjusting.is_none()
             && matches!(input, Input::Press(Key::Symbol('/')))
             && !session.can_search()
         {
@@ -186,6 +211,7 @@ pub fn run(
     desktop: &Desktop,
     session: Session,
     cli: &crate::Cli,
+    options: &mut SelectionOptions,
     pending: Option<crate::navigation::Pending<'_>>,
 ) -> Result<Option<Choice>> {
     let allow_scan = cli.targets.is_none();
@@ -202,7 +228,13 @@ pub fn run(
         refresh: (allow_scan && cli.refresh_ms > 0).then(|| Duration::from_millis(cli.refresh_ms)),
         last_key: std::time::Instant::now(),
     };
-    present(desktop, false, &mut nav)
+    nav.controls.options = *options;
+    let choice = present(desktop, false, &mut nav)?;
+    *options = nav.controls.options;
+    if matches!(choice, Some(Choice::Pick { .. })) {
+        options.latched = None;
+    }
+    Ok(choice)
 }
 
 struct Panel {
@@ -235,6 +267,7 @@ fn present<U: Ui>(
         inputs: vec![],
         repeat: repeat::Repeat::default(),
         repeat_movement: false,
+        repeat_arrows: false,
     };
     // Fetch output names and seat capabilities before opening a keyboard grab.
     queue.roundtrip(&mut state)?;
@@ -291,6 +324,7 @@ fn present<U: Ui>(
 
     let selected = 'events: loop {
         state.repeat_movement = ui.repeat_movement();
+        state.repeat_arrows = ui.repeat_arrows();
         let timeout = state
             .repeat
             .remaining()
@@ -298,7 +332,7 @@ fn present<U: Ui>(
             .or_else(|| ui.loading().then_some(Duration::from_millis(40)));
         dispatch(&mut queue, &mut state, timeout)?;
         if let Some(key) = state.repeat.take_due() {
-            state.inputs.push(Input::Press(key));
+            state.repeat_key_event(key);
         }
         if state.cancelled {
             break None;
@@ -405,11 +439,27 @@ struct State {
     inputs: Vec<Input>,
     repeat: repeat::Repeat,
     repeat_movement: bool,
+    repeat_arrows: bool,
+}
+
+impl State {
+    fn repeat_key_event(&mut self, key: Key) {
+        if self.repeat_arrows
+            && let Key::Arrow(d) = key
+        {
+            self.inputs.push(Input::Press(Key::HeldArrow(d)));
+        } else if self.repeat_movement {
+            self.inputs.push(Input::Press(key));
+        }
+    }
 }
 
 fn key_for(sym: Keysym) -> Option<Key> {
     Some(match sym {
         Keysym::Escape => Key::Escape,
+        Keysym::F2 => Key::Function(2),
+        Keysym::F3 => Key::Function(3),
+        Keysym::F4 => Key::Function(4),
         Keysym::F5 => Key::Refresh,
         Keysym::BackSpace => Key::Backspace,
         Keysym::Return | Keysym::KP_Enter => Key::Enter,
@@ -439,7 +489,7 @@ impl KeyboardHandler for State {
     ) {
         self.repeat.stop();
         if let Some(key) = key_for(event.keysym) {
-            if self.repeat_movement {
+            if self.repeat_movement || (self.repeat_arrows && matches!(key, Key::Arrow(_))) {
                 self.repeat.press(key, event.raw_code);
             }
             self.inputs.push(Input::Press(key));
@@ -479,12 +529,12 @@ impl KeyboardHandler for State {
         _: u32,
         event: KeyEvent,
     ) {
-        if self.repeat_movement
+        if (self.repeat_movement || self.repeat_arrows)
             && let Some(key @ (Key::Letter('h' | 'j' | 'k' | 'l') | Key::Arrow(_))) =
                 key_for(event.keysym)
         {
             self.repeat.stop();
-            self.inputs.push(Input::Press(key));
+            self.repeat_key_event(key);
         }
     }
     fn update_repeat_info(

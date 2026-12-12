@@ -1,5 +1,5 @@
 //! Capture before mapping the overlay, then recognize off the Wayland thread.
-use super::{Frame, Word, capture, local_tessdata, parse_ocr};
+use super::{Frame, Options, Scan, local_tessdata};
 use anyhow::{Context, Result, ensure};
 use rustix::process::{Pid, Signal, kill_process_group};
 use std::{
@@ -11,19 +11,19 @@ use std::{
 
 pub struct Reading {
     child: Option<Child>,
-    worker: Option<JoinHandle<Result<Vec<Word>>>>,
+    worker: Option<JoinHandle<Result<Scan>>>,
     languages: String,
     separate_group: bool,
 }
 
 impl Reading {
-    pub fn start(output: &str, width: u32, height: u32, languages: &str) -> Result<Self> {
+    pub(super) fn start(ppm: Vec<u8>, options: Options, languages: &str) -> Result<Self> {
         ensure!(
             languages.split('+').all(|lang| !lang.is_empty()
                 && lang.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_')),
             "expected a Tesseract language list such as eng or chi_sim+eng"
         );
-        let ppm = capture(output, width, height, false)?;
+
         let mut command = Command::new("tesseract");
         if let Some(path) = local_tessdata(languages) {
             command.env("TESSDATA_PREFIX", path);
@@ -39,14 +39,13 @@ impl Reading {
             "-c",
             "tessedit_create_tsv=1",
         ]);
-        Self::spawn(command, ppm, width, height, languages)
+        Self::spawn(command, ppm, options, languages)
     }
 
     fn spawn(
         mut command: Command,
         ppm: Vec<u8>,
-        width: u32,
-        height: u32,
+        options: Options,
         languages: &str,
     ) -> Result<Self> {
         // A daemon worker already owns a process group. Keep its OCR helper
@@ -86,13 +85,13 @@ impl Reading {
                         .map_err(|_| anyhow::anyhow!("OCR writer panicked"))?
                         .context("sending screenshot to tesseract")
                 })?;
-                Ok(frame.logical_words(parse_ocr(&tsv)?, width, height))
+                frame.scan(&tsv, options)
             },
         )?);
         Ok(reading)
     }
 
-    pub fn poll(&mut self) -> Result<Option<Vec<Word>>> {
+    pub fn poll(&mut self) -> Result<Option<Scan>> {
         if !self
             .worker
             .as_ref()
@@ -107,7 +106,7 @@ impl Reading {
         self.finish(status).map(Some)
     }
 
-    pub(super) fn wait(mut self) -> Result<Vec<Word>> {
+    pub fn wait(mut self) -> Result<Scan> {
         let status = self
             .child
             .as_mut()
@@ -117,7 +116,7 @@ impl Reading {
         self.finish(status)
     }
 
-    fn finish(&mut self, status: ExitStatus) -> Result<Vec<Word>> {
+    fn finish(&mut self, status: ExitStatus) -> Result<Scan> {
         self.child.take(); // Process has been reaped; never signal this PID again.
         let result = self.worker.take().unwrap().join();
         ensure!(
@@ -159,7 +158,23 @@ mod tests {
         ppm.resize(ppm.len() + 512 * 256 * 3, 255);
         let mut cmd = std::process::Command::new("sh");
         cmd.args(["-c", script]);
-        Reading::spawn(cmd, ppm, 256, 128, "eng").unwrap()
+        Reading::spawn(
+            cmd,
+            ppm,
+            Options {
+                rect: crate::session::Rect {
+                    x: 0,
+                    y: 0,
+                    w: 256,
+                    h: 128,
+                },
+                segment: false,
+                hints: false,
+                confidence: 35,
+            },
+            "eng",
+        )
+        .unwrap()
     }
 
     #[test]
@@ -184,7 +199,7 @@ mod tests {
         let start = Instant::now();
         let words = loop {
             if let Some(words) = reading.poll().unwrap() {
-                break words;
+                break words.words;
             }
             assert!(start.elapsed() < Duration::from_secs(3));
             std::thread::sleep(Duration::from_millis(5));

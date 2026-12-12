@@ -9,7 +9,7 @@ use rustix::{
 use std::{
     fs::File,
     io::{Read, Seek},
-    os::unix::process::CommandExt,
+    os::{fd::AsRawFd, unix::process::CommandExt},
     process::{Child, Command, Stdio},
 };
 
@@ -20,7 +20,7 @@ pub(super) struct Worker {
 }
 
 impl Worker {
-    pub(super) fn start(step: &Step, in_macro: bool) -> Result<Self> {
+    pub(super) fn start(step: &Step, in_macro: bool, config: &File) -> Result<Self> {
         // Anonymous output avoids a full pipe stalling the worker, and lets
         // the service reply even if a launched application inherited stderr.
         let stdout = File::from(memfd_create("keydex-out", MemfdFlags::CLOEXEC)?);
@@ -30,8 +30,26 @@ impl Worker {
         if in_macro {
             command.env("KEYDEX_MACRO_STEP", "1");
         }
+        // Keep the original arguments intact so toggle can compare them even
+        // across configuration reloads with different snapshot descriptors.
+        if super::inspect::accepts(step) {
+            command.arg("query").args(step);
+        } else {
+            command.arg(&step[0]);
+            if !step
+                .iter()
+                .take_while(|a| a.as_str() != "--")
+                .any(|a| a == "--config" || a.starts_with("--config="))
+            {
+                command.arg(format!(
+                    "--config=/proc/{}/fd/{}",
+                    std::process::id(),
+                    config.as_raw_fd()
+                ));
+            }
+            command.args(&step[1..]);
+        }
         let child = command
-            .args(step)
             .env("KEYDEX_WORKER", "1")
             .process_group(0)
             .stdin(Stdio::null())

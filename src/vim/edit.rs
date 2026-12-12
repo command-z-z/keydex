@@ -20,19 +20,74 @@ pub struct Edit {
     pub change: Change,
     pub(super) expected: String,
     pub(super) before: usize,
+    // AT-SPI offsets count Unicode scalars. Vim counts grapheme clusters.
+    pub(super) replace_chars: usize,
 }
 
-#[derive(Debug, PartialEq, Eq, serde::Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
 #[serde(tag = "operation", rename_all = "snake_case")]
 pub enum Change {
     Write { count: usize, text: String },
     DeleteLine,
+    Substitute { text: String },
     Paste,
     Undo,
     Redo,
 }
 
+#[derive(Clone, Copy, Default)]
+pub(super) enum Scope {
+    #[default]
+    Fixed,
+    Words(usize),
+    ToEnd,
+}
+
+// Only the user's command and replacement content survive re-recognition.
+// Position, source text, AT-SPI selection and focus must all be obtained anew.
+#[derive(Clone)]
+pub(super) struct RepeatChange {
+    scope: Scope,
+    after: bool,
+    change: Change,
+}
+
 impl Vim {
+    pub(super) fn repeat_change(&mut self) -> Outcome {
+        let Some(RepeatChange {
+            scope,
+            after,
+            mut change,
+        }) = self.last_change.clone()
+        else {
+            return Outcome::Continue;
+        };
+        let mut start = self.cursor;
+        let line_end = self.text.lines[self.text.line(start)].end;
+        if let Change::Write { ref mut count, .. } = change {
+            match scope {
+                Scope::Fixed => (),
+                Scope::ToEnd => *count = line_end - start,
+                Scope::Words(n) => {
+                    let words = &self.text.words;
+                    let first = words.partition_point(|w| w.end <= start);
+                    let Some(last) = words.get(first + n - 1) else {
+                        self.notice = Some("Not enough words to repeat");
+                        return Outcome::Continue;
+                    };
+                    start = words[first].start;
+                    *count = last.end - start;
+                }
+            }
+            if *count > 512 || start + *count > line_end {
+                self.notice = Some("Repeat must fit on one line");
+                return Outcome::Continue;
+            }
+        }
+        self.scope = scope;
+        self.plan(start, after, change)
+    }
+
     fn edge(&self, index: usize, after: bool) -> Point {
         let rect = self.text.cells[index].rect;
         let offset = if after {
@@ -48,15 +103,26 @@ impl Vim {
 
     // Compare the entire OCR token at the caret, even when replacing only one
     // character. For a longer visual range include every character to be removed.
-    pub(super) fn plan(&self, index: usize, after: bool, change: Change) -> Outcome {
+    pub(super) fn plan(&mut self, index: usize, after: bool, change: Change) -> Outcome {
         let count = match change {
             Change::Write { count, .. } => count,
             _ => 0,
         };
         let i = self.text.words.partition_point(|w| w.end <= index);
         let range = match self.text.words.get(i) {
+            _ if matches!(change, Change::DeleteLine | Change::Substitute { .. }) => {
+                self.text.lines[self.text.line(index)].clone()
+            }
             Some(word) if word.contains(&index) => word.start..word.end.max(index + count),
             _ => index..index + count.max(1),
+        };
+        self.last_change = match change {
+            Change::Write { .. } | Change::DeleteLine => Some(RepeatChange {
+                scope: self.scope,
+                after,
+                change: change.clone(),
+            }),
+            Change::Substitute { .. } | Change::Paste | Change::Undo | Change::Redo => None,
         };
         Outcome::Edit(Edit {
             at: self.edge(index, after),
@@ -65,6 +131,7 @@ impl Vim {
                 .copy(range.start..index + usize::from(after))
                 .chars()
                 .count(),
+            replace_chars: self.text.copy(index..index + count).chars().count(),
             expected: self.text.copy(range),
             change,
         })
@@ -105,6 +172,12 @@ impl Vim {
             self.notice = Some("Read only    Start keydex vim --edit to modify an editable field");
             return Outcome::Continue;
         }
+        if (self.visual.is_some() && (count > 1 || !matches!(key, 'x' | 'd' | 'c' | 'r')))
+            || (count > 1 && !matches!(key, 'x' | 'r' | 'd' | 'c'))
+        {
+            self.notice = Some("Unsupported selection or count");
+            return Outcome::Continue;
+        }
         let after = matches!(key, 'a' | 'p');
         let line = &self.text.lines[self.text.line(self.cursor)];
         let change = match key {
@@ -129,11 +202,28 @@ impl Vim {
             'r' | 'x' => {
                 return self.replace(self.cursor..(self.cursor + count).min(line.end), key);
             }
-            'D' => return self.replace(self.cursor..line.end, 'd'),
-            'C' => return self.replace(self.cursor..line.end, 'c'),
+            'D' | 'C' => {
+                self.scope = Scope::ToEnd;
+                return self.replace(self.cursor..line.end, key.to_ascii_lowercase());
+            }
             'd' | 'c' => {
                 self.pending.prefix = Some(key);
+                self.pending.operator_count = count;
                 return Outcome::Continue;
+            }
+            'p' | 'P' if self.named.is_some() => {
+                let Some(text) = self.registers.text.get(&self.named.unwrap()) else {
+                    self.notice = Some("Session register is empty");
+                    return Outcome::Continue;
+                };
+                if text.is_empty() || validate(text).is_err() {
+                    self.notice = Some("Choose a single line of up to 4096 bytes");
+                    return Outcome::Continue;
+                }
+                Change::Write {
+                    count: 0,
+                    text: text.to_owned(),
+                }
             }
             'p' | 'P' => Change::Paste,
             'u' => Change::Undo,
@@ -143,7 +233,7 @@ impl Vim {
     }
 }
 
-fn validate(text: &str) -> Result<()> {
+pub(super) fn validate(text: &str) -> Result<()> {
     ensure!(
         text.len() <= 4096
             && !text
@@ -166,22 +256,21 @@ impl Change {
         match self {
             Self::Write { count, text } => {
                 ensure!(count <= 512, "selection too large");
-                if count > 0 {
-                    args.extend(["-M", "shift"]);
-                    for _ in 0..count {
-                        args.extend(["-k", "Right"]);
-                    }
-                    args.extend(["-m", "shift"]);
-                    if text.is_empty() {
-                        args.extend(["-k", "Delete"]);
-                    }
+                if count > 0 && text.is_empty() {
+                    args.extend(["-k", "Delete"]);
                 }
                 input = text;
             }
-            Self::DeleteLine => args.extend([
-                "-k", "Home", "-M", "shift", "-k", "End", "-k", "Right", "-m", "shift", "-k",
-                "Delete",
-            ]),
+            // The precise logical line was selected and checked through
+            // AT-SPI. Home/End could instead follow visual wrapping.
+            Self::DeleteLine => args.extend(["-k", "Delete"]),
+            Self::Substitute { text } => {
+                ensure!(text.len() <= 1024, "substitution exceeds 1024 bytes");
+                if text.is_empty() {
+                    args.extend(["-k", "Delete"]);
+                }
+                input = text;
+            }
             Self::Paste => {
                 let out = Command::new("wl-paste")
                     .args(["--no-newline", "--type", "text"])
@@ -211,6 +300,16 @@ impl Edit {
             );
             Ok(())
         };
+        let edit_check = accessibility::EditCheck {
+            text: &self.expected,
+            before: self.before,
+            line: match self.change {
+                Change::DeleteLine => Some(accessibility::LineEdit::Delete),
+                Change::Substitute { .. } => Some(accessibility::LineEdit::Substitute),
+                _ => None,
+            },
+            replace_chars: self.replace_chars,
+        };
         let keys = self.change.keys()?;
         check()?;
         ensure!(
@@ -220,12 +319,7 @@ impl Edit {
         check()?;
         pointer.perform(desktop, self.at, Action::LeftClick)?;
         ensure!(
-            accessibility::editable(
-                window.pid,
-                window.rect,
-                self.at,
-                Some((&self.expected, self.before))
-            )?,
+            accessibility::editable(window.pid, window.rect, self.at, Some(edit_check))?,
             "edit cancelled: focused text at caret does not match the OCR target"
         );
         check()?;
@@ -248,6 +342,23 @@ impl Edit {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn replace_only_edits_the_verified_selection() {
+        let delete = Change::Write {
+            count: 4,
+            text: String::new(),
+        }
+        .keys()
+        .unwrap();
+        assert_eq!(delete.args, ["-k", "Delete"]);
+        let replace = Change::Write {
+            count: 4,
+            text: "new".into(),
+        }
+        .keys()
+        .unwrap();
+        assert_eq!(replace.args, ["-"]);
+    }
     #[test]
     fn data_is_never_parsed_as_options_or_control_keys() {
         let keys = Change::Write {

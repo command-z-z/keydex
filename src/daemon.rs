@@ -1,5 +1,7 @@
 //! Local IPC for one active Keydex session per user.
 mod child;
+mod hooks;
+mod inspect;
 mod server;
 #[cfg(test)]
 mod tests;
@@ -42,11 +44,12 @@ const HELP: &str = "Keydex session service
 
   keydex daemon                   Run the service in the foreground
   keydex status                   Show the current mode and available macros as JSON
-  keydex watch                    Stream JSON events until the service stops
+  keydex watch [--event LIST] [--mode LIST]  Stream JSON events, optionally filtered
   keydex run MODE [OPTIONS]       Run a mode and wait for its result
-  keydex toggle [MODE [OPTIONS]]  Cancel an active mode, or start one (default hints)
+  keydex toggle [MODE [OPTIONS]]  Same arguments cancel, different ones switch in one step
   keydex cancel                   Cancel the active mode and remaining macro steps
   keydex query MODE [OPTIONS]     Dump hints, grid, vim or monitors without input
+  keydex query app|window|cursor  Inspect the active app, window or pointer (Hyprland)
   keydex macro NAME [--dry-run]   Run a named sequence from [macros]
   keydex reload                   Check the config and reload macros
   keydex stop                     Cancel the active mode and stop the daemon
@@ -54,9 +57,25 @@ const HELP: &str = "Keydex session service
 When the daemon is offline, toggle and query run the mode directly.
 Use --dry-run after MODE for previews. See keydex --help for mode options.";
 
+#[derive(Parser)]
+#[command(name = "keydex watch", disable_help_flag = true)]
+struct WatchFilter {
+    #[arg(long, value_delimiter = ',', value_parser = ["status","started","step","finished","cancelled","failed","reloaded","stopped"])]
+    event: Vec<String>,
+    #[arg(long, value_delimiter = ',', value_parser = clap::builder::PossibleValuesParser::new(MODES.iter().copied().chain(["app","window","cursor"])))]
+    mode: Vec<String>,
+}
+
+impl WatchFilter {
+    fn accepts(&self, event: &str, mode: Option<&str>) -> bool {
+        (self.event.is_empty() || self.event.iter().any(|v| v == event))
+            && (self.mode.is_empty() || self.mode.iter().any(|v| Some(v.as_str()) == mode))
+    }
+}
+
 enum Request {
     Status,
-    Watch,
+    Watch(WatchFilter),
     Run(Step),
     Toggle(Step),
     Query(Step),
@@ -72,7 +91,7 @@ impl Request {
         let (verb, rest) = args.split_first().context("missing IPC command")?;
         Ok(match verb.as_str() {
             "status" if rest.is_empty() => Self::Status,
-            "watch" if rest.is_empty() => Self::Watch,
+            "watch" => Self::Watch(WatchFilter::try_parse_from(args)?),
             "reload" if rest.is_empty() => Self::Reload,
             "cancel" if rest.is_empty() => Self::Cancel,
             "stop" if rest.is_empty() => Self::Stop,
@@ -88,6 +107,7 @@ impl Request {
                     Self::Toggle(step)
                 }
             }
+            "query" if inspect::accepts(rest) => Self::Query(rest.to_vec()),
             "query" => {
                 let mut step = rest.to_vec();
                 let mode = step
@@ -101,7 +121,7 @@ impl Request {
                         mode.as_str(),
                         "hints" | "grid" | "recursive_grid" | "bisect" | "vim" | "monitor"
                     ),
-                    "query requires a navigation mode, vim or monitors"
+                    "query requires a navigation mode, vim, monitors, app, window or cursor"
                 );
                 step.push("--dump".into());
                 validate_step(&step)?;
@@ -183,17 +203,26 @@ fn parse_macros(text: &str) -> Result<Macros> {
     Ok(macros)
 }
 
+pub(crate) fn validate_hooks(text: &str) -> Result<()> {
+    hooks::Hooks::parse(text).map(drop)
+}
+
 pub fn validate_macros(text: &str) -> Result<()> {
     parse_macros(text).map(drop)
 }
 
+// A custom mode name may be a positional argument after "--", even when
+// the name itself looks like a flag.
+fn is_preview(step: &[String]) -> bool {
+    step.iter()
+        .take_while(|arg| arg.as_str() != "--")
+        .any(|arg| matches!(arg.as_str(), "--dump" | "--dry-run"))
+}
+
 fn preview(steps: &mut [Step]) {
     for step in steps {
-        if !step
-            .iter()
-            .any(|arg| matches!(arg.as_str(), "--dump" | "--dry-run"))
-        {
-            step.push("--dry-run".into());
+        if !is_preview(step) {
+            step.insert(1, "--dry-run".into());
         }
     }
 }
@@ -243,6 +272,7 @@ fn client(args: &[String], request: Request) -> Result<()> {
                     println!("{}", json!({"running":false,"mode":null}));
                     return Ok(());
                 }
+                Request::Query(args) if inspect::accepts(&args) => return inspect::run(&args[0]),
                 Request::Query(args) | Request::Toggle(args) => {
                     return Err(Command::new(env::current_exe()?).args(args).exec().into());
                 }
@@ -298,7 +328,16 @@ pub fn dispatch() -> Result<bool> {
                 .map_err(|_| anyhow::anyhow!("IPC arguments must be UTF-8"))
         })
         .collect::<Result<Vec<_>>>()?;
-    if args.len() == 2 && matches!(args[1].as_str(), "-h" | "--help") {
+    ensure!(
+        env::var_os("KEYDEX_HOOK").is_none() || matches!(args[0].as_str(), "status" | "query"),
+        "hooks may only use status and query over IPC"
+    );
+    if args[0] == "query" && inspect::accepts(&args[1..]) && env::var_os("KEYDEX_WORKER").is_some()
+    {
+        // This process already belongs to the service. Never send the query
+        // back through its socket or wait in the main event loop on hyprctl.
+        inspect::run(&args[1])?;
+    } else if args.len() == 2 && matches!(args[1].as_str(), "-h" | "--help") {
         println!("{HELP}");
     } else if args == ["daemon"] {
         server::serve()?;

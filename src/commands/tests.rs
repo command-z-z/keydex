@@ -110,3 +110,15 @@ fn example_loads_from_a_private_file_but_not_a_shared_writable_one() {
     assert_eq!(keys.handle(Letter('j'), false), Scroll { dx: 0, dy: 1 });
     assert!(shared.is_err());
 }
+
+#[test]
+fn enter_completes_a_scroll_step_without_cancelling_the_macro() {
+    let mut commands = Commands::scroll();
+    assert!(matches!(
+        commands.handle(Key::Letter('j'), false),
+        Outcome::Scroll { .. }
+    ));
+    assert!(commands.status().contains("Enter"));
+    assert_eq!(commands.handle(Key::Enter, false), Outcome::Finish);
+    assert_eq!(commands.handle(Key::Escape, false), Outcome::Cancel);
+}

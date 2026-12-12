@@ -1,6 +1,7 @@
+use super::hooks::{Hooks, Runner};
 use super::{
-    MAX_REQUEST, Macros, Reply, Request, Step, child::Worker, parse_macros, preview, same_user,
-    send, socket_path,
+    MAX_REQUEST, Macros, Reply, Request, Step, WatchFilter, child::Worker, parse_macros, preview,
+    same_user, send, socket_path,
 };
 use anyhow::{Context, Result, bail, ensure};
 use rustix::{
@@ -97,7 +98,8 @@ impl Drop for Endpoint {
 // seen by their child processes intact. Each job owns its snapshot until exit.
 struct Snapshot {
     macros: Macros,
-    config: Rc<File>,
+    config: File,
+    hooks: Hooks,
 }
 
 impl Snapshot {
@@ -129,10 +131,13 @@ impl Snapshot {
             .with_context(|| format!("validate {}", path.display()))?;
         Ok(Self {
             macros: parse_macros(&text)?,
-            config: Rc::new(config),
+            config,
+            hooks: Hooks::parse(&text)?,
         })
     }
 }
+
+const MAX_QUERIES: usize = 4;
 
 struct Job {
     steps: Vec<Step>,
@@ -140,22 +145,104 @@ struct Job {
     name: Option<String>,
     client: Option<UnixStream>,
     worker: Worker,
-    _config: Rc<File>,
+    snapshot: Rc<Snapshot>,
+    query: bool,
+}
+
+enum Progress {
+    Pending,
+    Next,
+    Finished,
+    Cancelled(&'static str),
+}
+
+// Only fixed text may reach watch, status and the service journal. Raw stderr
+// (potentially including edited text, paths and config) goes to the caller.
+fn safe_reason(stderr: &str) -> &'static str {
+    const REASONS: &[(&str, &str)] = &[
+        (
+            "focused text at caret",
+            "OCR text does not match the editable field",
+        ),
+        (
+            "editable text field",
+            "could not verify an editable text field",
+        ),
+        ("active window", "active window changed or unavailable"),
+        ("display changed", "display changed"),
+        ("no matching targets", "no matching targets, try grid"),
+        (
+            "unknown mode",
+            "unknown custom mode, check the configuration",
+        ),
+        (
+            "keymap TOML",
+            "invalid or missing custom mode configuration",
+        ),
+        (
+            "load config",
+            "cannot load configuration, run keydex config check",
+        ),
+        ("hints array", "invalid target data"),
+        ("words array", "invalid word data"),
+        ("tesseract", "OCR failed, check Tesseract and language data"),
+        ("grim", "screen capture failed, check grim"),
+        ("wtype", "keyboard input failed, check wtype"),
+        ("wl-copy", "clipboard copy failed"),
+        ("wl-paste", "clipboard paste failed"),
+        ("virtual pointer", "virtual pointer protocol unavailable"),
+        ("layer-shell", "layer-shell protocol unavailable"),
+        ("Wayland", "Wayland connection or output unavailable"),
+        ("hyprctl", "Hyprland session unavailable"),
+        ("swaymsg", "Sway session unavailable"),
+        ("AT-SPI", "accessibility scan failed"),
+    ];
+    REASONS
+        .iter()
+        .find_map(|(needle, message)| stderr.contains(needle).then_some(*message))
+        .unwrap_or("check keydex doctor or retry with keydex run")
 }
 
 impl Job {
-    fn respond(&mut self, reply: Reply) -> Result<()> {
-        if let Some(client) = &mut self.client {
-            send(client, &reply)?;
+    fn advance(&mut self) -> Result<Progress> {
+        if self.client.as_ref().is_some_and(disconnected) {
+            return Ok(Progress::Cancelled("client closed"));
         }
-        Ok(())
+        let Some((response, success)) = self.worker.finish()? else {
+            return Ok(Progress::Pending);
+        };
+        let Reply::Output { ref stderr, .. } = response else {
+            unreachable!("worker returned a non-output reply")
+        };
+        if !success && self.name.is_some() && stderr.trim().ends_with("macro cancelled") {
+            return Ok(Progress::Cancelled("macro cancelled"));
+        }
+        if let Some(client) = &mut self.client {
+            send(client, &response)?;
+        }
+        ensure!(
+            success,
+            "{} failed at step {}: {}",
+            self.steps[self.index][0],
+            self.index + 1,
+            safe_reason(stderr)
+        );
+        if self.index + 1 == self.steps.len() {
+            return Ok(Progress::Finished);
+        }
+        self.worker = Worker::start(&self.steps[self.index + 1], true, &self.snapshot.config)?;
+        self.index += 1;
+        Ok(Progress::Next)
     }
 }
 
 struct Server {
-    snapshot: Snapshot,
-    watchers: Vec<UnixStream>,
-    job: Option<Job>,
+    snapshot: Rc<Snapshot>,
+    hooks: Runner,
+    watchers: Vec<(UnixStream, WatchFilter)>,
+    // At most one interactive job and a bounded number of read-only queries.
+    jobs: Vec<Job>,
+    last_error: Option<String>,
 }
 
 fn disconnected(stream: &UnixStream) -> bool {
@@ -164,111 +251,119 @@ fn disconnected(stream: &UnixStream) -> bool {
 }
 
 impl Server {
-    fn status(&self, event: &str) -> serde_json::Value {
+    fn active(&self) -> Option<usize> {
+        self.jobs.iter().position(|job| !job.query)
+    }
+
+    fn status(&self, event: &str, index: Option<usize>) -> serde_json::Value {
+        let job = index.map(|i| &self.jobs[i]);
         json!({
             "event": event,
             "running": event != "stopped",
             "version": env!("CARGO_PKG_VERSION"),
             "pid": std::process::id(),
-            "mode": self.job.as_ref().map(|j| &j.steps[j.index][0]),
-            "macro": self.job.as_ref().and_then(|j| j.name.as_ref()),
-            "step": self.job.as_ref().map(|j| j.index + 1),
+            "mode": job.map(|j| &j.steps[j.index][0]),
+            "macro": job.and_then(|j| j.name.as_ref()),
+            "step": job.map(|j| j.index + 1),
+            "query": job.is_some_and(|j| j.query),
             "macros": self.snapshot.macros.keys().collect::<Vec<_>>(),
+            "last_error": self.last_error,
         })
     }
 
-    fn publish(&mut self, event: &str, reply: &Reply) {
-        let mut data = self.status(event);
+    fn publish(&mut self, event: &str, index: Option<usize>, reply: &Reply) {
+        let mut data = self.status(event, index);
         if let Reply::Error(error) = reply {
             data["error"] = json!(error);
         }
+        let mode = index.map(|i| {
+            let job = &self.jobs[i];
+            job.steps[job.index][0].as_str()
+        });
         let data = Reply::Event(data);
-        self.watchers.retain_mut(|s| send(s, &data).is_ok());
+        self.watchers
+            .retain_mut(|(s, filter)| !filter.accepts(event, mode) || send(s, &data).is_ok());
     }
 
-    fn end(&mut self, event: &str, reply: Reply) {
-        if self.job.is_some() {
-            self.publish(event, &reply);
-            let mut job = self.job.take().unwrap();
-            // Drop the worker before acknowledging cancellation.
-            drop(job.worker);
-            if let Some(ref mut stream) = job.client {
-                let _ = send(stream, &reply);
+    fn end(&mut self, index: usize, event: &'static str, reply: Reply) {
+        if event == "failed"
+            && !self.jobs[index].query
+            && let Reply::Error(error) = &reply
+        {
+            self.last_error = Some(error.clone());
+            if self.jobs[index].client.is_none() {
+                eprintln!("keydex: {error}");
             }
         }
+        self.publish(event, Some(index), &reply);
+        let mut job = self.jobs.swap_remove(index);
+        if !job.query {
+            self.hooks
+                .mode(&job.snapshot.hooks, &job.steps[job.index], event);
+        }
+        // Drop the worker before acknowledging cancellation.
+        drop(job.worker);
+        if let Some(ref mut stream) = job.client {
+            let _ = send(stream, &reply);
+        }
     }
 
-    fn next(&mut self) -> Result<()> {
-        let Some(job) = &mut self.job else {
-            return Ok(());
-        };
-        if job.client.as_ref().is_some_and(disconnected) {
-            self.end("cancelled", Reply::Error("client closed".into()));
-            return Ok(());
+    fn next(&mut self) {
+        // Iterate in reverse because end() uses swap_remove.
+        for index in (0..self.jobs.len()).rev() {
+            match self.jobs[index].advance() {
+                Ok(Progress::Pending) => {}
+                Ok(Progress::Next) => {
+                    let job = &self.jobs[index];
+                    self.hooks
+                        .mode(&job.snapshot.hooks, &job.steps[job.index - 1], "finished");
+                    self.hooks
+                        .mode(&job.snapshot.hooks, &job.steps[job.index], "started");
+                    self.publish("step", Some(index), &Reply::Done)
+                }
+                Ok(Progress::Finished) => self.end(index, "finished", Reply::Done),
+                Ok(Progress::Cancelled(reason)) => {
+                    self.end(index, "cancelled", Reply::Error(reason.into()))
+                }
+                Err(error) => self.end(index, "failed", Reply::Error(error.to_string())),
+            }
         }
-        let Some((response, success)) = job.worker.finish()? else {
-            return Ok(());
-        };
-        let cancelled = !success
-            && job.name.is_some()
-            && matches!(&response,Reply::Output {stderr,..} if stderr.trim().ends_with("macro cancelled"));
-        if cancelled {
-            self.end("cancelled", Reply::Error("macro cancelled".into()));
-            return Ok(());
-        }
-        job.respond(response)?;
-        ensure!(
-            success,
-            "{} failed at step {}",
-            job.steps[job.index][0],
-            job.index + 1
-        );
-        if job.index + 1 == job.steps.len() {
-            self.end("finished", Reply::Done);
-        } else {
-            job.worker = Worker::start(&job.steps[job.index + 1], true)?;
-            job.index += 1;
-            self.publish("step", &Reply::Done);
-        }
-        Ok(())
     }
 
     fn start(
         &mut self,
-        mut steps: Vec<Step>,
+        steps: Vec<Step>,
         name: Option<String>,
         client: Option<UnixStream>,
+        query: bool,
     ) -> Result<()> {
-        ensure!(
-            self.job.is_none(),
-            "another mode is active. Use keydex cancel first"
-        );
-        let config = self.snapshot.config.clone();
-        for step in &mut steps {
-            if !step
-                .iter()
-                .any(|a| a == "--config" || a.starts_with("--config="))
-            {
-                step.insert(
-                    1,
-                    format!(
-                        "--config=/proc/{}/fd/{}",
-                        std::process::id(),
-                        config.as_raw_fd()
-                    ),
-                );
-            }
+        if query {
+            ensure!(
+                self.jobs.iter().filter(|job| job.query).count() < MAX_QUERIES,
+                "too many concurrent queries"
+            );
+        } else {
+            ensure!(
+                self.active().is_none(),
+                "another mode is active. Use keydex cancel first"
+            );
         }
-        let worker = Worker::start(&steps[0], name.is_some())?;
-        self.job = Some(Job {
+        let snapshot = self.snapshot.clone();
+        let worker = Worker::start(&steps[0], name.is_some(), &snapshot.config)?;
+        if !query {
+            self.hooks.mode(&snapshot.hooks, &steps[0], "started");
+            self.last_error = None;
+        }
+        self.jobs.push(Job {
             steps,
             index: 0,
             name,
             client,
             worker,
-            _config: config,
+            snapshot,
+            query,
         });
-        self.publish("started", &Reply::Done);
+        self.publish("started", Some(self.jobs.len() - 1), &Reply::Done);
         Ok(())
     }
 
@@ -284,31 +379,47 @@ impl Server {
         let args: Vec<String> = serde_json::from_slice(&raw)?;
         let cancelled = || Reply::Error("mode cancelled".into());
         match Request::parse(&args)? {
-            Request::Status => send(stream, &Reply::Event(self.status("status")))?,
-            Request::Watch => {
-                self.watchers.retain(|s| !disconnected(s));
+            Request::Status => send(stream, &Reply::Event(self.status("status", self.active())))?,
+            Request::Watch(filter) => {
+                self.watchers.retain(|(s, _)| !disconnected(s));
                 ensure!(self.watchers.len() < 32, "too many watchers");
-                send(stream, &Reply::Event(self.status("status")))?;
+                let status = self.status("status", self.active());
+                if filter.accepts("status", status["mode"].as_str()) {
+                    send(stream, &Reply::Event(status))?;
+                }
                 stream.set_nonblocking(true)?;
-                self.watchers.push(stream.try_clone()?);
+                self.watchers.push((stream.try_clone()?, filter));
                 return Ok(false);
             }
             Request::Reload => {
-                self.snapshot = Snapshot::load()?;
-                self.publish("reloaded", &Reply::Done);
+                self.snapshot = Rc::new(Snapshot::load()?);
+                self.hooks.reloaded(&self.snapshot.hooks);
+                self.publish("reloaded", self.active(), &Reply::Done);
             }
             Request::Stop => return Ok(true),
-            Request::Cancel => self.end("cancelled", cancelled()),
-            Request::Toggle(step) => {
-                if self.job.is_some() {
-                    self.end("cancelled", cancelled());
-                } else {
-                    self.start(vec![step], None, None)?;
+            Request::Cancel => {
+                if let Some(index) = self.active() {
+                    self.end(index, "cancelled", cancelled());
                 }
-                send(stream, &Reply::Event(self.status("status")))?;
             }
-            Request::Run(step) | Request::Query(step) => {
-                self.start(vec![step], None, Some(stream.try_clone()?))?;
+            Request::Toggle(step) => {
+                let mut same = false;
+                if let Some(index) = self.active() {
+                    let job = &self.jobs[index];
+                    same = job.name.is_none() && job.steps[0] == step;
+                    self.end(index, "cancelled", cancelled());
+                }
+                if !same {
+                    self.start(vec![step], None, None, false)?;
+                }
+                send(stream, &Reply::Event(self.status("status", self.active())))?;
+            }
+            Request::Run(step) => {
+                self.start(vec![step], None, Some(stream.try_clone()?), false)?;
+                return Ok(false);
+            }
+            Request::Query(step) => {
+                self.start(vec![step], None, Some(stream.try_clone()?), true)?;
                 return Ok(false);
             }
             Request::Macro(name, dry) => {
@@ -321,7 +432,7 @@ impl Server {
                 if dry {
                     preview(&mut steps);
                 }
-                self.start(steps, Some(name), Some(stream.try_clone()?))?;
+                self.start(steps, Some(name), Some(stream.try_clone()?), false)?;
                 return Ok(false);
             }
         }
@@ -332,9 +443,11 @@ impl Server {
 
 pub(super) fn serve() -> Result<()> {
     let mut server = Server {
-        snapshot: Snapshot::load()?,
+        snapshot: Rc::new(Snapshot::load()?),
+        hooks: Runner::default(),
         watchers: Vec::new(),
-        job: None,
+        jobs: Vec::new(),
+        last_error: None,
     };
     // Sleep when idle. SIGCHLD wakes the server between macro steps.
     let (exit, shutdown) = UnixStream::pair()?;
@@ -349,10 +462,11 @@ pub(super) fn serve() -> Result<()> {
             PollFd::new(&wake, PollFlags::IN),
             PollFd::new(&endpoint.socket, PollFlags::IN),
         ];
-        if let Some(client) = server.job.as_ref().and_then(|j| j.client.as_ref()) {
+        for client in server.jobs.iter().filter_map(|j| j.client.as_ref()) {
             fds.push(PollFd::new(client, PollFlags::IN));
         }
-        match poll(&mut fds, None) {
+        let timeout = server.hooks.tick().map(TryInto::try_into).transpose()?;
+        match poll(&mut fds, timeout.as_ref()) {
             Ok(_) => {}
             Err(rustix::io::Errno::INTR) => continue,
             Err(e) => return Err(e.into()),
@@ -364,9 +478,7 @@ pub(super) fn serve() -> Result<()> {
         if !fds[1].revents().is_empty() {
             wake.read_exact(&mut [0; 1])?;
         }
-        if let Err(e) = server.next() {
-            server.end("failed", Reply::Error(format!("{e:#}")));
-        }
+        server.next();
         if incoming {
             let (mut client, _) = endpoint.socket.accept()?;
             match server.accept(&mut client) {
@@ -378,10 +490,12 @@ pub(super) fn serve() -> Result<()> {
             }
         }
     };
-    server.end("cancelled", Reply::Error("daemon stopped".into()));
+    for i in (0..server.jobs.len()).rev() {
+        server.end(i, "cancelled", Reply::Error("daemon stopped".into()));
+    }
     drop(endpoint);
-    server.publish("stopped", &Reply::Done);
-    for mut watcher in server.watchers {
+    server.publish("stopped", None, &Reply::Done);
+    for (mut watcher, _) in server.watchers {
         let _ = send(&mut watcher, &Reply::Done);
     }
     if let Some(mut stream) = stopper {

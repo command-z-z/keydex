@@ -1,6 +1,6 @@
 //! Settings are resolved for each invocation. CLI values take precedence
 //! over the focused app profile, then the global defaults.
-use crate::{Cli, CommandName, Strategy, commands::Commands};
+use crate::{CaptureScope, Cli, CommandName, Strategy, commands::Commands};
 use anyhow::{Context, Result, ensure};
 use clap::{ArgMatches, parser::ValueSource};
 use serde::Deserialize;
@@ -36,6 +36,10 @@ struct Theme {
 }
 
 pub struct Style {
+    pub grid: crate::session::GridKeys,
+    pub step_px: u8,
+    pub accelerate: bool,
+    pub precise: bool,
     pub background: Color,
     pub foreground: Color,
     pub accent: Color,
@@ -47,6 +51,10 @@ pub struct Style {
 impl Default for Style {
     fn default() -> Self {
         Self {
+            grid: Default::default(),
+            step_px: 1,
+            accelerate: true,
+            precise: false,
             background: Color(1., 0.86, 0.32),
             foreground: Color(0.03, 0.06, 0.11),
             accent: Color(0.45, 0.97, 0.86),
@@ -65,6 +73,8 @@ pub fn style() -> &'static Style {
 #[derive(Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 struct Hints {
+    capture_scope: Option<CaptureScope>,
+    min_confidence: Option<u8>,
     alphabet: Option<String>,
     strategy: Option<Strategy>,
     lang: Option<String>,
@@ -75,11 +85,16 @@ struct Hints {
 #[derive(Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 struct Vim {
+    capture_scope: Option<CaptureScope>,
+    min_confidence: Option<u8>,
     language: Option<String>,
 }
 #[derive(Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 struct Pointer {
+    step_px: Option<u8>,
+    accelerate: Option<bool>,
+    precise: Option<bool>,
     smooth_ms: Option<u64>,
 }
 #[derive(Default, Deserialize)]
@@ -89,7 +104,23 @@ struct Scroll {
 }
 #[derive(Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
+struct Grid {
+    row_keys: Option<String>,
+    column_keys: Option<String>,
+    subgrid_keys: Option<String>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct RecursiveGrid {
+    keys: Option<String>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
 struct Settings {
+    grid: Grid,
+    recursive_grid: RecursiveGrid,
     hints: Hints,
     vim: Vim,
     theme: Theme,
@@ -98,7 +129,33 @@ struct Settings {
 }
 
 impl Settings {
+    fn grid_settings(&self, grid: &mut crate::session::GridKeys) {
+        for (src, dest) in [
+            (&self.grid.row_keys, &mut grid.row_keys),
+            (&self.grid.column_keys, &mut grid.column_keys),
+            (&self.grid.subgrid_keys, &mut grid.subgrid_keys),
+            (&self.recursive_grid.keys, &mut grid.recursive_keys),
+        ] {
+            if let Some(s) = src {
+                dest.clone_from(s);
+            }
+        }
+    }
+
     fn check(&self) -> Result<()> {
+        let mut grid = crate::session::GridKeys::default();
+        self.grid_settings(&mut grid);
+        grid.check()?;
+        if let Some(step) = self.pointer.step_px {
+            ensure!((1..=100).contains(&step), "step_px must be 1..100");
+        }
+
+        for value in [self.hints.min_confidence, self.vim.min_confidence]
+            .into_iter()
+            .flatten()
+        {
+            ensure!(value <= 100, "min_confidence must be 0..100");
+        }
         if let Some(alphabet) = &self.hints.alphabet {
             crate::session::alphabet_keys(alphabet)?;
         }
@@ -132,7 +189,34 @@ impl Settings {
     }
 
     fn apply(self, cli: &mut Cli, args: &ArgMatches, style: &mut Style) {
+        self.grid_settings(&mut style.grid);
+        if let Some(v) = self.pointer.accelerate {
+            style.accelerate = v;
+        }
+        if let Some(v) = self.pointer.precise {
+            style.precise = v;
+        }
+        if let Some(v) = self.pointer.step_px {
+            style.step_px = v;
+        }
         let explicit = |name: &str| args.value_source(name) == Some(ValueSource::CommandLine);
+        if cli.targets.is_none() {
+            let (scope, confidence) = match cli.mode {
+                CommandName::Hints => (self.hints.capture_scope, self.hints.min_confidence),
+                CommandName::Vim => (self.vim.capture_scope, self.vim.min_confidence),
+                _ => (None, None),
+            };
+            if !explicit("capture_scope")
+                && let Some(scope) = scope
+            {
+                cli.capture_scope = scope;
+            }
+            if !explicit("min_confidence")
+                && let Some(n) = confidence
+            {
+                cli.min_confidence = n;
+            }
+        }
         if cli.mode == CommandName::Hints {
             let h = self.hints;
             if !explicit("strategy")
@@ -232,6 +316,9 @@ impl Config {
                 Commands::parse(name, text).with_context(|| format!("invalid mode {name}"))?;
             }
         }
+        if table.remove("hooks").is_some() {
+            crate::daemon::validate_hooks(text)?;
+        }
         if table.remove("macros").is_some() {
             crate::daemon::validate_macros(text)?;
         }
@@ -306,4 +393,11 @@ fn explicit_flags_win_over_app_and_global_configuration() {
     assert!(!cli.repeat);
     assert_eq!(cli.strategy, Strategy::Contour);
     assert_eq!(style.foreground, Color(1., 0., 128. / 255.));
+}
+
+#[test]
+fn validates_pointer_steps_and_shortcut_settings() {
+    assert!(Config::parse("[pointer]\nstep_px=3\naccelerate=true\nprecise=true").is_ok());
+    assert!(Config::parse("[pointer]\nstep_px=0").is_err());
+    assert!(Config::parse("[pointer]\nstep_px=101").is_err());
 }

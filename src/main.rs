@@ -47,6 +47,16 @@ enum Strategy {
     Axtree,
     Contour,
     Vision,
+    Segment,
+}
+
+#[derive(Clone, Copy, Debug, Default, ValueEnum, PartialEq, Eq, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum CaptureScope {
+    #[default]
+    Auto,
+    Window,
+    Screen,
 }
 
 #[derive(Parser, Debug)]
@@ -80,7 +90,7 @@ struct Cli {
     #[arg(long)]
     role: Option<String>,
 
-    /// Reopen navigation with freshly detected targets after each selection.
+    /// Re-scan after each navigation selection or successful live Vim action.
     #[arg(long, short = 'r')]
     repeat: bool,
 
@@ -91,6 +101,10 @@ struct Cli {
     /// Rescan idle hints periodically (0 disables, otherwise at least 500 ms).
     #[arg(long, default_value_t = 0)]
     refresh_ms: u64,
+
+    /// Wait for pixel adjustments and Enter before committing each navigation point.
+    #[arg(long)]
+    precise: bool,
 
     /// Animate pointer motion for 0..2000 ms (drags default to 180 ms).
     #[arg(long,default_value_t=0,value_parser=clap::value_parser!(u64).range(..=2000))]
@@ -103,6 +117,14 @@ struct Cli {
     /// Auto tries AT-SPI, then screenshot contours, then the grid.
     #[arg(long, value_enum, default_value = "auto")]
     strategy: Strategy,
+
+    /// Region for visual hints and Vim. Auto uses the focused window when available.
+    #[arg(long, value_enum, default_value = "auto", conflicts_with = "targets")]
+    capture_scope: CaptureScope,
+
+    /// Minimum OCR confidence, in percent.
+    #[arg(long, default_value_t = 35, value_parser=clap::value_parser!(u8).range(0..=100),conflicts_with="targets")]
+    min_confidence: u8,
 
     /// Global hints JSON or Vim words JSON. Use - for stdin.
     #[arg(long, conflicts_with = "strategy", value_name = "JSON")]
@@ -260,6 +282,15 @@ fn validate_mode_options(cli: &Cli) -> Result<()> {
         !matches!(cli.mode, Scroll | Mode | Monitor | Doctor) || cli.action.is_none(),
         "--action requires a navigation mode or vim"
     );
+    ensure!(
+        matches!(cli.mode, Hints | Vim)
+            || (cli.capture_scope == CaptureScope::Auto && cli.min_confidence == 35),
+        "capture settings require hints or vim"
+    );
+    ensure!(
+        !cli.precise || matches!(cli.mode, Hints | Grid | RecursiveGrid | Bisect),
+        "--precise requires a navigation mode"
+    );
     ensure!(cli.mode == Vim || !cli.edit, "--edit requires vim");
     ensure!(
         !cli.edit || cli.targets.is_none(),
@@ -286,8 +317,10 @@ fn validate_mode_options(cli: &Cli) -> Result<()> {
         "cannot rescan static targets"
     );
     ensure!(
-        !cli.repeat || matches!(cli.mode, Hints | Grid | RecursiveGrid | Bisect),
-        "repeat requires a navigation mode"
+        !cli.repeat
+            || matches!(cli.mode, Hints | Grid | RecursiveGrid | Bisect)
+            || (cli.mode == Vim && cli.targets.is_none()),
+        "repeat requires a navigation mode or live vim"
     );
     session::alphabet_keys(&cli.alphabet)?;
     ensure!(

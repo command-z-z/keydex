@@ -40,6 +40,7 @@ keyboard=$!
 trap 'kill "$keyboard" "$registry" "$compositor" 2>/dev/null || true' EXIT
 python3 - "$1" <<'PY'
 import json
+from pathlib import Path
 import subprocess
 import sys
 import time
@@ -116,6 +117,38 @@ external = ["hints","--targets",named]
 assert run(*external, "--dry-run", keys=["slash","s","z","Tab","Return"]) == "270 110"
 assert run(*external, "--search", "shezhi", "--dry-run",keys=["Return"])=="170 110"
 assert [b["label"] for b in json.loads(run(*external,"--search","sz","--dump"))["hints"]]==["A","S"]
+# Filtering can uncover a target beyond the visible 512, or an alias hidden
+# by a control at the same position. Confirm the label and the selected point.
+dense = json.dumps({"hints": [
+    {"x": i % 32 * 30, "y": i // 32 * 25, "width": 20, "height": 18,
+     "title": "设置" if i == 512 else "Other"} for i in range(513)
+]})
+lookup = ["hints","--targets",dense,"--search","sz"]
+assert [h["title"] for h in json.loads(run(*lookup,"--dump"))["hints"]] == ["设置"]
+assert run(*lookup,"--dry-run",keys=["Return"]) == "10 409"
+aliases = json.dumps({"hints": [
+    {"x": x, "y": 100, "width": 40, "height": 20, "title": title}
+    for title,x in [("Saved",150),("Other",250),("Save",250)]
+]})
+ranked = ["hints","--targets",aliases,"--search","save"]
+hits = json.loads(run(*ranked,"--dump"))["hints"]
+assert [(h["label"],h["title"]) for h in hits] == [("S","Save"),("A","Saved")], hits
+assert run(*ranked,"--dry-run",keys=["Return"]) == "270 110"
+
+grid = Path.home() / "grid.toml"
+grid.write_text("""[grid]
+row_keys = "qw"
+column_keys = "ert"
+subgrid_keys = "qweasdzxc"
+[recursive_grid]
+keys = "zxcvbnmas"
+""")
+grid.chmod(0o600)
+layout = ["--config",str(grid)]
+assert len(json.loads(run("grid",*layout,"--dump"))["hints"]) == 6
+assert run("grid",*layout,"--dry-run",keys="wtq") == "739 448"
+assert run("recursive_grid",*layout,"--dry-run",keys=["z","Return"]) == "170 128"
+
 # Detect a renamed GTK button while the overlay is active. F5 and the idle
 # timer should both acquire live names on a second scan.
 for name,timer in [("Archive",False),("Camera",True)]:
@@ -198,6 +231,6 @@ with subprocess.Popen(["wtype", "-P", "space", "-s", "800", "-k", "s", "-k", "a"
     run("hints", "--targets", targets, "--alphabet", "as")
     assert sender.wait() == 0
 check_pointer(500, [], "early space")
-print("Wayland: search, repeat, refresh, four navigation modes, cancel, dry run and five GTK pointer actions passed.")
+print("Wayland: full search, aliases, ranking, grid settings, repeat, refresh, four navigation modes, cancel, dry run and five GTK pointer actions passed.")
 PY
 ISOLATED

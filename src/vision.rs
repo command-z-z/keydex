@@ -2,42 +2,95 @@
 mod ocr;
 pub use ocr::Reading;
 
-use crate::{session::Rect, vim::Word};
+use crate::{
+    CaptureScope, Cli, CommandName, Strategy,
+    desktop::{Desktop, Window},
+    session::Rect,
+    vim::Word,
+};
 use anyhow::{Context, Result, ensure};
 use std::{env, path::PathBuf, process::Command};
 
-pub fn detect(output: &str, width: u32, height: u32) -> Result<Vec<Rect>> {
-    let ppm = capture(output, width, height, true)?;
-    let frame = Frame::parse(&ppm)?;
-    Ok(contours(&frame)
-        .into_iter()
-        .filter_map(|rect| frame.logical(rect, width, height))
-        .collect())
+/// A local rectangle and its matching global grim selection. A named screen
+/// is used for full captures. An explicit window never widens to a screen.
+pub struct Capture {
+    selector: &'static str,
+    value: String,
+    rect: Rect,
 }
 
-pub fn words(output: &str, width: u32, height: u32, languages: &str) -> Result<Vec<Word>> {
-    Reading::start(output, width, height, languages)?.wait()
-}
-
-fn capture(output: &str, width: u32, height: u32, contour: bool) -> Result<Vec<u8>> {
-    ensure!(
-        !output.is_empty() && width > 0 && height > 0,
-        "invalid output"
-    );
-    let mut grim = Command::new("grim");
-    if contour {
-        // Keep the edge thresholds in logical pixels even on HiDPI outputs.
-        grim.args(["-s", "1"]);
+impl Capture {
+    pub fn new(desk: &Desktop, window: Option<Window>, scope: CaptureScope) -> Result<Self> {
+        let s = desk.screen;
+        if scope != CaptureScope::Screen
+            && let Some(window) = window
+        {
+            let rect = window
+                .rect
+                .clip(s)
+                .context("focused window lies outside the selected output")?;
+            let value = format!("{},{} {}x{}", s.x + rect.x, s.y + rect.y, rect.w, rect.h);
+            return Ok(Self {
+                selector: "-g",
+                value,
+                rect,
+            });
+        }
+        ensure!(
+            scope != CaptureScope::Window,
+            "no focused window to capture"
+        );
+        Ok(Self {
+            selector: "-o",
+            value: desk.output.clone(),
+            rect: Rect { x: 0, y: 0, ..s },
+        })
     }
-    let capture = grim
-        .args(["-o", output, "-t", "ppm", "-"])
-        .output()
-        .context("cannot run grim for visual hints")?;
-    ensure!(
-        capture.status.success(),
-        "grim could not capture the selected output"
-    );
-    Ok(capture.stdout)
+
+    fn ppm(&self, logical: bool) -> Result<Vec<u8>> {
+        let mut grim = Command::new("grim");
+        if logical {
+            grim.args(["-s", "1"]);
+        }
+        let capture = grim
+            .args([self.selector, &self.value, "-t", "ppm", "-"])
+            .output()
+            .context("cannot run grim for visual hints")?;
+        ensure!(
+            capture.status.success(),
+            "grim could not capture the selected region"
+        );
+        Ok(capture.stdout)
+    }
+
+    pub fn detect(&self) -> Result<Vec<Rect>> {
+        let ppm = self.ppm(true)?;
+        Ok(Frame::parse(&ppm)?.regions(self.rect))
+    }
+
+    pub fn read(&self, cli: &Cli) -> Result<Reading> {
+        let options = Options {
+            rect: self.rect,
+            segment: cli.strategy == Strategy::Segment,
+            hints: cli.mode == CommandName::Hints,
+            confidence: cli.min_confidence,
+        };
+        Reading::start(self.ppm(options.segment)?, options, &cli.lang)
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Options {
+    rect: Rect,
+    hints: bool,
+    segment: bool,
+    confidence: u8,
+}
+
+#[derive(Debug)]
+pub struct Scan {
+    pub words: Vec<Word>,
+    pub shapes: Vec<Rect>,
 }
 
 struct Frame<'a> {
@@ -70,14 +123,57 @@ impl<'a> Frame<'a> {
         Ok(Self { width, height, rgb })
     }
 
-    fn logical_words(&self, words: Vec<Word>, width: u32, height: u32) -> Vec<Word> {
-        words
+    fn convert(&self, r: Rect, bounds: Rect) -> Option<Rect> {
+        let local = self.logical(r, bounds.w, bounds.h)?;
+        Some(Rect {
+            x: local.x + bounds.x,
+            y: local.y + bounds.y,
+            ..local
+        })
+    }
+
+    fn regions(&self, bounds: Rect) -> Vec<Rect> {
+        contours(self)
             .into_iter()
-            .filter_map(|mut word| {
-                word.rect = self.logical(word.rect, width, height)?;
-                Some(word)
-            })
+            .filter_map(|r| self.convert(r, bounds))
             .collect()
+    }
+
+    fn scan(&self, bytes: &[u8], options: Options) -> Result<Scan> {
+        let mut words: Vec<Word> = Vec::new();
+        let mut previous = None;
+        for (line, mut word) in parse_ocr(bytes, options.confidence)? {
+            let Some(rect) = self.convert(word.rect, options.rect) else {
+                continue;
+            };
+            word.rect = rect;
+            // Never join separate OCR blocks. Keep Latin words individually
+            // addressable even when Tesseract assigns two buttons one line.
+            if options.hints
+                && previous == Some(line)
+                && let Some(last) = words.last_mut()
+                && join_han(last, &word)
+            {
+                continue;
+            }
+            previous = Some(line);
+            words.push(word);
+        }
+        // Segment uses a single frame. A word has a more precise click point
+        // than a surrounding outline. Keep text-free shapes such as icons.
+        let mut shapes = if options.segment {
+            self.regions(options.rect)
+        } else {
+            vec![]
+        };
+        shapes.retain(|shape| {
+            !words.iter().any(|word| {
+                let p = word.rect.center();
+                (shape.x..shape.x + shape.w as i32).contains(&p.x)
+                    && (shape.y..shape.y + shape.h as i32).contains(&p.y)
+            })
+        });
+        Ok(Scan { words, shapes })
     }
 
     fn logical(&self, rect: Rect, width: u32, height: u32) -> Option<Rect> {
@@ -112,30 +208,63 @@ pub fn local_tessdata(languages: &str) -> Option<PathBuf> {
         .then_some(path)
 }
 
-fn parse_ocr(bytes: &[u8]) -> Result<Vec<Word>> {
+type Line = [u32; 4];
+
+fn parse_ocr(bytes: &[u8], threshold: u8) -> Result<impl Iterator<Item = (Line, Word)> + '_> {
     let tsv = std::str::from_utf8(bytes).context("invalid Tesseract response")?;
     ensure!(
         tsv.starts_with("level\tpage_num\t"),
         "Tesseract returned no TSV header"
     );
-    Ok(tsv.lines().filter_map(word).collect())
+    Ok(tsv.lines().filter_map(move |s| word(s, threshold)))
 }
 
-fn word(line: &str) -> Option<Word> {
+fn word(line: &str, threshold: u8) -> Option<(Line, Word)> {
     let mut fields = line.splitn(12, '\t');
     if fields.next()? != "5" {
         return None;
     }
-    let x = fields.nth(5)?.parse().ok()?;
+    let mut id = [0; 4];
+    for field in &mut id {
+        *field = fields.next()?.parse().ok()?;
+    }
+    let x = fields.nth(1)?.parse().ok()?;
     let y = fields.next()?.parse().ok()?;
     let w = fields.next()?.parse().ok()?;
     let h = fields.next()?.parse().ok()?;
     let confidence: f32 = fields.next()?.parse().ok()?;
     let text = fields.next()?.trim();
-    (confidence >= 35.0 && !text.is_empty()).then(|| Word {
-        rect: Rect { x, y, w, h },
-        text: text.to_owned(),
+    (confidence >= f32::from(threshold) && !text.is_empty()).then(|| {
+        (
+            id,
+            Word {
+                rect: Rect { x, y, w, h },
+                text: text.to_owned(),
+            },
+        )
     })
+}
+
+fn join_han(last: &mut Word, word: &Word) -> bool {
+    let han = |c: char| matches!(c,'㐀'..='鿿'|'豈'..='﫿'|'𠀀'..='𲎯');
+    let a = last.rect;
+    let b = word.rect;
+    let height = a.h.min(b.h);
+    if !last.text.ends_with(han)
+        || !word.text.starts_with(han)
+        || b.x < a.x
+        || b.x > a.x + a.w as i32 + (height / 4) as i32
+        || a.center().y.abs_diff(b.center().y) > height / 3
+    {
+        return false;
+    }
+    last.rect.y = a.y.min(b.y);
+    last.rect.h = (a.y + a.h as i32)
+        .max(b.y + b.h as i32)
+        .abs_diff(last.rect.y);
+    last.rect.w = a.w.max((b.x + b.w as i32).abs_diff(a.x));
+    last.text.push_str(&word.text);
+    true
 }
 
 fn contours(frame: &Frame<'_>) -> Vec<Rect> {
@@ -219,8 +348,8 @@ mod tests {
 
     #[test]
     fn plain_ocr_text_indicates_a_missing_tsv_output_mode() {
-        assert!(parse_ocr(b"Save settings\n").is_err());
-        assert!(parse_ocr(b"level\tpage_num\tblock_num\tpar_num\tline_num\tword_num\tleft\ttop\twidth\theight\tconf\ttext\n").unwrap().is_empty());
+        assert!(parse_ocr(b"Save settings\n", 35).is_err());
+        assert!(parse_ocr(b"level\tpage_num\tblock_num\tpar_num\tline_num\tword_num\tleft\ttop\twidth\theight\tconf\ttext\n",35).unwrap().next().is_none());
     }
 
     #[test]
@@ -231,7 +360,23 @@ mod tests {
             height: 100,
             rgb: &[],
         };
-        let words = frame.logical_words(parse_ocr(data.as_bytes()).unwrap(), 100, 50);
+        let words = frame
+            .scan(
+                data.as_bytes(),
+                Options {
+                    rect: Rect {
+                        x: 0,
+                        y: 0,
+                        w: 100,
+                        h: 50,
+                    },
+                    segment: false,
+                    hints: false,
+                    confidence: 35,
+                },
+            )
+            .unwrap()
+            .words;
         assert_eq!(words[0].text, "文件");
         assert_eq!(
             words[0].rect,
@@ -247,12 +392,12 @@ mod tests {
     #[test]
     fn ocr_accepts_confident_word_boxes_only() {
         let row = "5\t1\t7\t2\t3\t4\t100\t24\t30\t18\t72.6\t设置";
-        let r = word(row).unwrap().rect;
+        let r = word(row, 35).unwrap().1.rect;
         assert_eq!((r.x, r.y, r.w, r.h), (100, 24, 30, 18));
-        assert!(word(&row.replacen('5', "4", 1)).is_none());
-        assert!(word(&row.replace("72.6", "2.5")).is_none());
-        assert!(word(&row.replace("设置", " ")).is_none());
-        assert!(word("5\t1").is_none());
+        assert!(word(&row.replacen('5', "4", 1), 35).is_none());
+        assert!(word(&row.replace("72.6", "2.5"), 35).is_none());
+        assert!(word(&row.replace("设置", " "), 35).is_none());
+        assert!(word("5\t1", 35).is_none());
     }
 
     #[test]
@@ -301,4 +446,34 @@ mod tests {
         assert_eq!((boxes[0].x, boxes[0].y), (12, 15));
         assert_eq!((boxes[1].x, boxes[1].y), (120, 15));
     }
+}
+
+#[test]
+fn split_han_glyphs_stay_searchable_after_opening_visual_hints() {
+    let frame = Frame {
+        width: 120,
+        height: 90,
+        rgb: &[],
+    };
+    let ocr = "level\tpage_num\t...\n5\t1\t1\t1\t1\t1\t0\t4\t12\t16\t98\t设\n5\t1\t1\t1\t1\t2\t13\t4\t12\t16\t98\t置\n5\t1\t1\t1\t1\t3\t60\t4\t12\t16\t98\t另";
+    let items = frame
+        .scan(
+            ocr.as_bytes(),
+            Options {
+                rect: Rect {
+                    x: 0,
+                    y: 0,
+                    w: 120,
+                    h: 90,
+                },
+                segment: false,
+                hints: true,
+                confidence: 35,
+            },
+        )
+        .unwrap()
+        .words;
+    assert_eq!(items.len(), 2);
+    assert!(crate::search::matches(&items[0].text, "sz"));
+    assert_eq!(items[0].rect.w, 25);
 }

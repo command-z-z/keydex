@@ -6,6 +6,12 @@ use std::ops::Range;
 use unicode_segmentation::UnicodeSegmentation;
 
 pub(super) enum Prompt {
+    Substitute(super::substitute::Command),
+    Character {
+        command: char,
+        count: usize,
+        yank: bool,
+    },
     Find {
         query: String,
         matches: Matches,
@@ -48,7 +54,7 @@ impl Matches {
     }
 }
 
-fn printable(key: Key, shift: bool) -> Option<char> {
+pub(super) fn printable(key: Key, shift: bool) -> Option<char> {
     let c = match key {
         Key::Letter(c) if shift => c.to_ascii_uppercase(),
         Key::Letter(c) | Key::Symbol(c) => c,
@@ -74,6 +80,11 @@ fn modify(s: &mut String, key: Key, shift: bool, max: usize) {
 impl Vim {
     pub(super) fn prompt_view(&self, view: &mut View) {
         match &self.prompt {
+            Some(Prompt::Substitute(command)) => command.view(self, view),
+            Some(Prompt::Character { command, .. }) => {
+                view.status =
+                    format!("VIM    {command}    Type a character on this line    Esc: cancel");
+            }
             Some(Prompt::Find { query, matches }) => {
                 let marker = if matches.backward { '?' } else { '/' };
                 view.status = format!(
@@ -173,10 +184,30 @@ impl Vim {
             return Outcome::Continue;
         }
         match &mut prompt {
+            Prompt::Substitute(command) => {
+                if let Some(outcome) = command.input(self, key, shift) {
+                    return outcome;
+                }
+            }
+            Prompt::Character {
+                command,
+                count,
+                yank,
+            } => {
+                if let Some(target) = printable(key, shift) {
+                    let find = super::motions::CharacterFind {
+                        command: *command,
+                        target,
+                    };
+                    self.last_find = Some(find);
+                    return self.find_character(find, *count, *yank, false, false);
+                }
+            }
             Prompt::Find { query, matches } => {
                 if key == Key::Enter {
                     if !query.is_empty() {
                         self.matches = std::mem::take(matches);
+                        self.last_query = std::mem::take(query);
                     }
                     self.search('n', 1);
                     return Outcome::Continue;

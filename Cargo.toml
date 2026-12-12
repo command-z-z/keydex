@@ -1,6 +1,6 @@
 [package]
 name = "keydex"
-version = "1.0.0"
+version = "2.0.0-rc.1"
 edition = "2024"
 description = "Keyboard navigation, text selection and desktop automation on Linux Wayland"
 publish = false

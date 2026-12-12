@@ -205,19 +205,33 @@ pub fn detect(pid: u32, window: Rect) -> Result<Vec<Target>> {
     Ok(targets)
 }
 
+#[derive(Clone, Copy)]
+pub enum LineEdit {
+    Delete,
+    Substitute,
+}
+
+#[derive(Clone, Copy)]
+pub struct EditCheck<'a> {
+    pub text: &'a str,
+    pub before: usize,
+    pub line: Option<LineEdit>,
+    pub replace_chars: usize,
+}
+
 /// Verify a Vim write against a visible editable text control. Password,
 /// terminal and generic container roles cannot authorize keyboard injection.
 pub fn editable(
     pid: u32,
     window: Rect,
     point: crate::session::Point,
-    expected: Option<(&str, usize)>,
+    expected: Option<EditCheck<'_>>,
 ) -> Result<bool> {
     fn visit(
         node: &Node,
         window: Rect,
         point: crate::session::Point,
-        expected: Option<(&str, usize)>,
+        expected: Option<EditCheck<'_>>,
         remaining: &mut i32,
         depth: u8,
     ) -> bool {
@@ -246,7 +260,7 @@ pub fn editable(
                 && point.x.abs_diff(bounds.x) < bounds.w
                 && point.y.abs_diff(bounds.y) < bounds.h
             {
-                return expected.is_none_or(|(text, before)| child.matches_caret(text, before));
+                return expected.is_none_or(|check| child.prepare_edit(check));
             }
             if visit(&child, window, point, expected, remaining, depth - 1) {
                 return true;

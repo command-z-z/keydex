@@ -95,12 +95,14 @@ impl Monitors {
 pub enum Tool {
     Commands(Commands),
     Vim(Box<Vim>),
-    Reading(crate::vision::Reading, bool),
+    Reading(crate::vision::Reading, bool, Option<Box<Vim>>),
     Monitor(Monitors),
 }
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Effect {
+    Finished,
+    Reread(i32),
     Scroll { dx: i32, dy: i32 },
     Click(Action),
     Launch(Vec<String>),
@@ -111,6 +113,7 @@ pub enum Effect {
 }
 
 struct ToolUi<'a> {
+    live: bool,
     tool: Tool,
     pointer: Option<&'a mut Pointer>,
     modifiers: Modifiers,
@@ -120,12 +123,34 @@ struct ToolUi<'a> {
 pub fn run(desktop: &Desktop, tool: Tool, pointer: Option<&mut Pointer>) -> Result<Option<Effect>> {
     let all_outputs = matches!(tool, Tool::Monitor(_));
     let mut ui = ToolUi {
+        live: false,
         tool,
         pointer,
         modifiers: Modifiers::default(),
         pending: None,
     };
     present(desktop, all_outputs, &mut ui)
+}
+
+pub fn live_vim(
+    desktop: &Desktop,
+    reading: crate::vision::Reading,
+    edit: bool,
+    pointer: Option<&mut Pointer>,
+    history: &mut Option<Box<Vim>>,
+) -> Result<Option<Effect>> {
+    let mut ui = ToolUi {
+        live: true,
+        tool: Tool::Reading(reading, edit, history.take()),
+        pointer,
+        modifiers: Modifiers::default(),
+        pending: None,
+    };
+    let result = present(desktop, false, &mut ui)?;
+    if let Tool::Vim(vim) = ui.tool {
+        *history = Some(vim);
+    }
+    Ok(result)
 }
 
 impl Ui for ToolUi<'_> {
@@ -136,10 +161,17 @@ impl Ui for ToolUi<'_> {
     }
 
     fn update(&mut self) -> Result<bool> {
-        if let Tool::Reading(reading, edit) = &mut self.tool
+        if let Tool::Reading(reading, edit, history) = &mut self.tool
             && let Some(words) = reading.poll()?
         {
-            self.tool = Tool::Vim(Box::new(Vim::new(words)?.with_edit(*edit)));
+            let mut next = Vim::new(words.words)?.with_edit(*edit);
+            if let Some(mut previous) = history.take() {
+                if let Some(rect) = previous.view().cursor {
+                    next.resume_at(rect.center());
+                }
+                next.carry_from(&mut previous);
+            }
+            self.tool = Tool::Vim(Box::new(next));
             return Ok(true);
         }
         Ok(false)
@@ -194,6 +226,7 @@ impl Ui for ToolUi<'_> {
                 self.pending = match &mut self.tool {
                     Tool::Commands(commands) => match commands.handle(key, m.shift) {
                         commands::Outcome::Cancel => return Ok(Break(None)),
+                        commands::Outcome::Finish => Some(Effect::Finished),
                         commands::Outcome::Continue => None,
                         commands::Outcome::Click(action) => Some(Effect::Click(action)),
                         commands::Outcome::Launch(args) => Some(Effect::Launch(args)),
@@ -204,6 +237,23 @@ impl Ui for ToolUi<'_> {
                             return Ok(Break(None));
                         }
                         None
+                    }
+                    Tool::Vim(vim)
+                        if self.live
+                            && vim.repeat_movement()
+                            && matches!(
+                                key,
+                                Key::Refresh | Key::Ctrl('l' | 'u' | 'd' | 'e' | 'y')
+                            ) =>
+                    {
+                        let dy = match key {
+                            Key::Ctrl('u') => -6,
+                            Key::Ctrl('d') => 6,
+                            Key::Ctrl('e') => 1,
+                            Key::Ctrl('y') => -1,
+                            _ => 0,
+                        };
+                        Some(Effect::Reread(dy))
                     }
                     Tool::Vim(vim) => match vim.handle(key, m.shift) {
                         vim::Outcome::Cancel => return Ok(Break(None)),
@@ -253,6 +303,7 @@ mod tests {
     #[test]
     fn shift_scroll_waits_for_release_and_can_be_cancelled() {
         let mut ui = ToolUi {
+            live: false,
             tool: Tool::Commands(Commands::scroll()),
             pointer: None,
             modifiers: Modifiers {

@@ -3,6 +3,7 @@
 mod edit;
 mod motions;
 mod prompt;
+mod substitute;
 mod text;
 use crate::session::{Key, Point, Rect, View};
 pub use edit::{Change, Edit};
@@ -31,6 +32,7 @@ struct Pending {
     count: usize,
     yank: Option<usize>,
     prefix: Option<char>,
+    operator_count: usize,
 }
 
 impl Pending {
@@ -42,10 +44,20 @@ impl Pending {
             }
             s.push('y');
         }
+        if self.operator_count > 1 {
+            s.push_str(&self.operator_count.to_string());
+        }
+        if let Some(op) = self.prefix {
+            match op {
+                'D' => s.push_str("di"),
+                'C' => s.push_str("ci"),
+                _ => s.push(op),
+            }
+        }
         if self.count > 0 {
             s.push_str(&self.count.to_string());
         }
-        s.extend(self.prefix);
+
         s
     }
 }
@@ -66,6 +78,11 @@ pub struct Vim {
     prompt: Option<Prompt>,
     registers: motions::Registers,
     matches: Matches,
+    last_find: Option<motions::CharacterFind>,
+    last_query: String,
+    named: Option<char>,
+    scope: edit::Scope,
+    last_change: Option<edit::RepeatChange>,
     notice: Option<&'static str>,
 }
 
@@ -81,6 +98,11 @@ impl Vim {
             prompt: None,
             registers: motions::Registers::default(),
             matches: Matches::default(),
+            last_find: None,
+            last_query: String::new(),
+            named: None,
+            scope: edit::Scope::default(),
+            last_change: None,
             notice: None,
         })
     }
@@ -88,6 +110,36 @@ impl Vim {
     pub fn with_edit(mut self, enabled: bool) -> Self {
         self.edit = enabled;
         self
+    }
+
+    /// Restore a screen position, never a cell index from a different image.
+    pub fn resume_at(&mut self, point: Point) {
+        self.cursor = self
+            .text
+            .cells
+            .iter()
+            .enumerate()
+            .min_by_key(|(_, cell)| {
+                let center = cell.rect.center();
+                u128::from(center.x.abs_diff(point.x)).pow(2)
+                    + u128::from(center.y.abs_diff(point.y)).pow(2)
+            })
+            .map_or(0, |(i, _)| i);
+        self.goal_x = None;
+    }
+
+    /// Transfer only commands that remain meaningful after a fresh capture.
+    pub fn carry_from(&mut self, previous: &mut Vim) {
+        self.registers = std::mem::take(&mut previous.registers);
+        self.last_find = previous.last_find.take();
+        if self.edit && previous.edit {
+            self.last_change = previous.last_change.take();
+        }
+        self.last_query = std::mem::take(&mut previous.last_query);
+        self.matches = Matches {
+            backward: previous.matches.backward,
+            ranges: self.text.find(&self.last_query),
+        };
     }
 
     pub fn repeat_movement(&self) -> bool {
@@ -100,13 +152,22 @@ impl Vim {
         }
         let a = self.text.line(visual.anchor);
         let b = self.text.line(self.cursor);
-        let first = visual.anchor - self.text.lines[a].start;
-        let last = self.cursor - self.text.lines[b].start;
+        let first = self.text.cells[visual.anchor].rect;
+        let last = self.text.cells[self.cursor].rect;
+        // Use the outer glyph edges as column boundaries. OCR cells vary in
+        // width, and separate lines need not share a left margin.
+        let left = first.x.min(last.x);
+        let right = (first.x + first.w as i32).max(last.x + last.w as i32);
         self.text.lines[a.min(b)..=a.max(b)]
             .iter()
             .map(|line| {
-                (line.start + first.min(last)).min(line.end)
-                    ..(line.start + first.max(last) + 1).min(line.end)
+                let cells = &self.text.cells[line.clone()];
+                let inside = |c: &text::Cell| (left..right).contains(&c.rect.center().x);
+                let Some(start) = cells.iter().position(inside) else {
+                    return line.end..line.end;
+                };
+                let end = cells.iter().rposition(inside).unwrap();
+                line.start + start..line.start + end + 1
             })
             .collect()
     }
@@ -142,7 +203,11 @@ impl Vim {
                 },
             ),
         };
-        let prefix = self.pending.label();
+        let mut prefix = self.pending.label();
+        if let Some(name) = self.named {
+            prefix.insert(0, name);
+            prefix.insert(0, '"');
+        }
         let row = self.text.line(self.cursor) + 1;
         let rows = self.text.lines.len();
         let highlights = self
@@ -175,8 +240,57 @@ impl Vim {
 
     pub fn handle(&mut self, key: Key, shift: bool) -> Outcome {
         self.notice = None;
+        if self.prompt.is_none() && matches!(key, Key::Letter(':') | Key::Symbol(':')) {
+            self.prompt = Some(Prompt::Substitute(substitute::Command::new(self)));
+            self.pending = Pending::default();
+            self.named = None;
+            return Outcome::Continue;
+        }
+        if self.pending.prefix == Some('"') {
+            self.pending = Pending::default();
+            if let Key::Letter(name) = key
+                && name.is_ascii_alphabetic()
+                && !shift
+            {
+                self.named = Some(name);
+            }
+            return Outcome::Continue;
+        }
+        let result = self.interpret(key, shift);
+        if let Some(name) = self.named
+            && self.pending == Pending::default()
+            && self.prompt.is_none()
+        {
+            self.named = None;
+            if let Outcome::Copy(text) = result {
+                self.visual = None;
+                if text.len() > 65536 {
+                    self.notice = Some("Selection exceeds the 64 KiB register limit");
+                    self.registers.text.remove(&name);
+                } else {
+                    self.registers.text.insert(name, text);
+                    self.notice = Some("Copied to session register");
+                }
+                return Outcome::Continue;
+            }
+        }
+        result
+    }
+
+    fn interpret(&mut self, key: Key, shift: bool) -> Outcome {
         if let Some(prompt) = self.prompt.take() {
             return self.handle_prompt(prompt, key, shift);
+        }
+        self.scope = edit::Scope::default();
+        if self.named.is_some() && key == Key::Escape {
+            self.pending = Pending::default();
+            return Outcome::Continue;
+        }
+        if (self.pending != Pending::default() || self.named.is_some())
+            && matches!(key, Key::Ctrl(_) | Key::Enter)
+        {
+            self.pending = Pending::default();
+            return Outcome::Continue;
         }
         let key = match key {
             Key::Ctrl('v') => {
@@ -191,7 +305,7 @@ impl Vim {
                 self.pending = Pending::default();
                 return Outcome::Continue;
             }
-            Key::Ctrl('r') if self.edit => {
+            Key::Ctrl('r') if self.edit && self.visual.is_none() => {
                 return self.plan(self.cursor, false, Change::Redo);
             }
             Key::Letter(c) if shift => c.to_ascii_uppercase(),
@@ -210,17 +324,57 @@ impl Vim {
                 };
             }
             Key::Enter => return Outcome::Select(self.text.cells[self.cursor].rect.center()),
-            _ => return Outcome::Continue,
+            _ => {
+                self.pending = Pending::default();
+                return Outcome::Continue;
+            }
         };
 
         let Pending {
             count,
             yank,
             prefix,
+            operator_count,
         } = std::mem::take(&mut self.pending);
-        let n = count.max(1) * yank.unwrap_or(1).max(1);
+        let n = count
+            .max(1)
+            .saturating_mul(yank.unwrap_or(1).max(1))
+            .saturating_mul(operator_count.max(1))
+            .min(9999);
+        if self.named.is_some() && yank.is_none() && !matches!(key, 'y' | 'Y' | 'p' | 'P') {
+            return Outcome::Continue;
+        }
+        // Reject invalid yank suffixes before dispatching commands. In
+        // particular, an accidental yx must never issue a delete request.
+        if yank.is_some()
+            && !matches!(
+                key,
+                'y' | 'Y'
+                    | 'i'
+                    | 'g'
+                    | 'G'
+                    | 'h'
+                    | 'j'
+                    | 'k'
+                    | 'l'
+                    | 'w'
+                    | 'b'
+                    | 'e'
+                    | '0'
+                    | '$'
+                    | 'f'
+                    | 'F'
+                    | 't'
+                    | 'T'
+                    | ';'
+                    | ','
+            )
+        {
+            return Outcome::Continue;
+        }
         let before = self.cursor;
         match (prefix, key) {
+            (None, '"') if count == 0 => self.pending.prefix = Some('"'),
             (Some(op @ ('q' | '@')), register) => self.register(op, register, n),
             (None, 'q') if self.registers.recording.take().is_some() => {}
             (None, 'q' | '@') => {
@@ -228,6 +382,13 @@ impl Vim {
                 self.pending.count = count;
             }
             (None, '.') => {
+                if self.edit && self.last_change.is_some() {
+                    if self.visual.is_some() || count > 0 {
+                        self.notice = Some("Repeat one change from normal mode");
+                        return Outcome::Continue;
+                    }
+                    return self.repeat_change();
+                }
                 if let Some(last) = self.registers.last {
                     self.motion(
                         last.key,
@@ -236,15 +397,28 @@ impl Vim {
                     );
                 }
             }
+            (None, 'f' | 'F' | 't' | 'T') => {
+                self.prompt = Some(Prompt::Character {
+                    command: key,
+                    count: n,
+                    yank: yank.is_some(),
+                });
+            }
+            (None, ';' | ',') => {
+                if let Some(last) = self.last_find {
+                    return self.find_character(last, n, yank.is_some(), true, key == ',');
+                }
+            }
             (None, '/' | '?' | 's' | 'n' | 'N') => self.search(key, n),
-            (Some('d'), 'd') => {
+            (Some('d'), 'd') if n == 1 => {
                 return self.plan(before, false, Change::DeleteLine);
             }
             (Some('c' | 'd'), 'i') => {
                 self.pending.prefix = Some(if prefix == Some('c') { 'C' } else { 'D' });
-                self.pending.count = count;
+                self.pending.operator_count = n;
             }
-            (Some('c' | 'd'), '$') => {
+            (Some('c' | 'd'), '$') if n == 1 => {
+                self.scope = edit::Scope::ToEnd;
                 let end = self.text.lines[self.text.line(before)].end;
                 return self.replace(before..end, prefix.unwrap());
             }
@@ -257,8 +431,14 @@ impl Vim {
                 let words = &self.text.words;
                 let first = words.partition_point(|w| w.end <= before);
                 let start = words[first].start;
-                let end = words[(first + n - 1).min(words.len() - 1)].end;
+                let last = first + n - 1;
+                let end = words[last.min(words.len() - 1)].end;
                 if matches!(prefix, Some('C' | 'D')) {
+                    if last >= words.len() || self.text.line(before) != self.text.line(end - 1) {
+                        self.notice = Some("Select existing words on one line");
+                        return Outcome::Continue;
+                    }
+                    self.scope = edit::Scope::Words(n);
                     return self.replace(start..end, if prefix == Some('C') { 'c' } else { 'd' });
                 }
                 if yank.is_some() {
@@ -277,6 +457,7 @@ impl Vim {
                     count,
                     yank,
                     prefix: Some(key),
+                    operator_count: 0,
                 };
             }
             (None, 'v' | 'V') => {

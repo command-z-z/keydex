@@ -24,11 +24,23 @@ F = "double_click"
 [hints]
 alphabet = "asdfghjkl"
 strategy = "auto"
+capture_scope = "auto"
+min_confidence = 35
 lang = "chi_sim+eng"
 repeat = false
 refresh_ms = 0
 
+[grid]
+row_keys = "asdfghjkl"
+column_keys = "asdfghjkl"
+subgrid_keys = "asdfghjkl"
+
+[recursive_grid]
+keys = "rtyfghvbn"
+
 [vim]
+capture_scope = "auto"
+min_confidence = 35
 language = "chi_sim+eng"
 
 [theme]
@@ -39,6 +51,9 @@ foreground = "#080f1c"
 accent = "#73f7db"
 
 [pointer]
+step_px = 1
+accelerate = true
+precise = false
 smooth_ms = 0
 
 [scroll]
@@ -47,6 +62,11 @@ smooth = false
 # 每一步都要手动选取，按 Esc 可取消尚未执行的步骤。
 [macros]
 point_read = [["grid", "--action", "move_mouse"], ["scroll"]]
+read_then_pick = [["scroll"], ["hints", "--precise"]]
+
+# 仅常驻服务执行。取消不会发送失败通知。
+[hooks]
+# on_failure = ["notify-send", "Keydex", "操作未完成，请运行 keydex status 查看原因"]
 
 # 可按 Hyprland 窗口 class 或 Sway app_id 覆盖上述设置。
 # [apps."kitty".hints]

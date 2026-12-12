@@ -2,22 +2,24 @@
 # Isolate HOME and run the installed binary, including update and rollback.
 set -euo pipefail
 archive=$(realpath "$1")
+version=$(awk -F'"' '/^version = / {print $2; exit}' "$(dirname "$0")/../Cargo.toml")
+test -n "$version"
 tmp=$(mktemp -d)
 trap 'rm -r --one-file-system -- "$tmp"' EXIT
-export HOME="$tmp" XDG_CONFIG_HOME="$tmp/.config" XDG_STATE_HOME="$tmp/.local/state"
+export HOME="$tmp" XDG_RUNTIME_DIR="$tmp" XDG_CONFIG_HOME="$tmp/.config" XDG_STATE_HOME="$tmp/.local/state"
 unset WAYLAND_DISPLAY DISPLAY HYPRLAND_INSTANCE_SIGNATURE SWAYSOCK
 tar -xzf "$archive" -C "$tmp"
-cd "$tmp/keydex-1.0.0"
+cd "$tmp/keydex-$version"
 sha256sum --quiet -c SHA256SUMS
 ./install.sh
 bin="$HOME/.local/bin/keydex"
-[[ "$("$bin" --version)" == "keydex 1.0.0" ]]
+[[ "$("$bin" --version)" == "keydex $version" ]]
 "$bin" config check
 config="$XDG_CONFIG_HOME/keydex/config.toml"
 echo '# keep this local setting' >> "$config"
 printf '#!/bin/sh\necho prior\n' > "$bin"
 ./install.sh
-[[ "$("$bin" --version)" == "keydex 1.0.0" ]]
+[[ "$("$bin" --version)" == "keydex $version" ]]
 grep -q 'keep this local setting' "$config"
 ./install.sh --rollback
 [[ "$("$bin" --version)" == prior ]]

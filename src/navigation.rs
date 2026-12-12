@@ -32,7 +32,7 @@ impl Pending<'_> {
         let Some(words) = self.reading.poll()? else {
             return Ok(None);
         };
-        let targets = ocr_targets(words, query.is_some() || self.cli.text.is_some());
+        let targets = ocr_targets(words);
         build_session(self.cli, self.screen, Mode::Hints, targets, query).map(Some)
     }
 }
@@ -51,7 +51,9 @@ fn detect(cli: &Cli, desk: &Desktop, window: Option<Window>, force_ocr: bool) ->
     let screen = desk.screen;
     let search = cli.search.is_some() || cli.text.is_some();
     let auto = cli.strategy == Strategy::Auto;
-    if !force_ocr && (auto || cli.strategy == Strategy::Axtree) {
+    let role = cli.role.as_deref().map(str::to_ascii_lowercase);
+    let visual = matches!(role.as_deref(), Some("text" | "contour"));
+    if !force_ocr && ((auto && !visual) || cli.strategy == Strategy::Axtree) {
         match accessible(window, Duration::from_millis(if auto { 450 } else { 2000 })) {
             Ok(targets)
                 if !auto
@@ -65,23 +67,25 @@ fn detect(cli: &Cli, desk: &Desktop, window: Option<Window>, force_ocr: bool) ->
             Err(error) => return Err(error),
         }
     }
-    if search || force_ocr || cli.strategy == Strategy::Vision {
-        if !cli.dump {
-            return Ok(Detection::Reading(vision::Reading::start(
-                &desk.output,
-                screen.w,
-                screen.h,
-                &cli.lang,
-            )?));
-        }
-        let words = vision::words(&desk.output, screen.w, screen.h, &cli.lang)?;
-        return Ok(Detection::Ready(
-            mode,
-            ocr_targets(words, search || force_ocr),
-        ));
+    if cli.role.is_some() && auto && !force_ocr && !visual {
+        // A grid point has no semantic role. Falling back to a grid here
+        // would turn an empty "button" query into 81 clickable candidates.
+        return Ok(Detection::Ready(mode, vec![]));
     }
-    match vision::detect(&desk.output, screen.w, screen.h) {
-        Ok(rects) if !auto || !rects.is_empty() => Ok(Detection::Ready(
+    let capture = vision::Capture::new(desk, window, cli.capture_scope)?;
+    if search
+        || force_ocr
+        || matches!(cli.strategy, Strategy::Vision | Strategy::Segment)
+        || role.as_deref() == Some("text")
+    {
+        let reading = capture.read(cli)?;
+        if !cli.dump {
+            return Ok(Detection::Reading(reading));
+        }
+        return Ok(Detection::Ready(mode, ocr_targets(reading.wait()?)));
+    }
+    match capture.detect() {
+        Ok(rects) if !auto || cli.role.is_some() || !rects.is_empty() => Ok(Detection::Ready(
             mode,
             rects
                 .into_iter()
@@ -93,7 +97,7 @@ fn detect(cli: &Cli, desk: &Desktop, window: Option<Window>, force_ocr: bool) ->
                 .collect(),
         )),
         Ok(_) => Ok(Detection::Ready(Mode::Grid, vec![])),
-        Err(error) if auto => {
+        Err(error) if auto && cli.role.is_none() => {
             eprintln!("keydex: {error}, using grid");
             Ok(Detection::Ready(Mode::Grid, vec![]))
         }
@@ -101,43 +105,20 @@ fn detect(cli: &Cli, desk: &Desktop, window: Option<Window>, force_ocr: bool) ->
     }
 }
 
-fn is_han(c: char) -> bool {
-    matches!(c, '㐀'..='鿿' | '豈'..='﫿' | '𠀀'..='𲎯')
-}
-
-fn ocr_targets(words: Vec<crate::vim::Word>, search: bool) -> Vec<Target> {
-    // Sparse OCR often emits each Chinese character separately. Group adjacent
-    // glyphs on the same line for search, never across an inter-control gap.
-    let mut out: Vec<Target> = vec![];
-    for word in words {
-        let r = word.rect;
-        if let Some(prev) = out.last_mut()
-            && (search || (prev.text.ends_with(is_han) && word.text.starts_with(is_han)))
-        {
-            let a = prev.rect;
-            let height = a.h.min(r.h);
-            if r.x >= a.x
-                && r.x <= a.x + a.w as i32 + (height / 2) as i32
-                && a.center().y.abs_diff(r.center().y) <= height / 3
-            {
-                let bottom = (a.y + a.h as i32).max(r.y + r.h as i32);
-                prev.rect.y = r.y.min(a.y);
-                prev.rect.h = bottom.abs_diff(prev.rect.y);
-                prev.rect.w = a.w.max((r.x + r.w as i32).abs_diff(a.x));
-                if word.text.is_ascii() && prev.text.is_ascii() {
-                    prev.text.push(' ');
-                }
-                prev.text.push_str(&word.text);
-                continue;
-            }
-        }
-        out.push(Target {
-            rect: r,
+fn ocr_targets(scan: vision::Scan) -> Vec<Target> {
+    scan.words
+        .into_iter()
+        .map(|word| Target {
+            rect: word.rect,
             text: word.text,
             role: "text".into(),
-        });
-    }
-    out
+        })
+        .chain(scan.shapes.into_iter().map(|rect| Target {
+            rect,
+            text: String::new(),
+            role: "contour".into(),
+        }))
+        .collect()
 }
 
 fn build_session(
@@ -177,6 +158,7 @@ pub fn run(mut desk: Desktop, mut cli: Cli) -> Result<()> {
         .as_deref()
         .map(crate::read_targets)
         .transpose()?;
+    let mut options = overlay::SelectionOptions::new(cli.precise);
     let mut ocr = false;
     loop {
         let screen = desk.screen;
@@ -222,7 +204,7 @@ pub fn run(mut desk: Desktop, mut cli: Cli) -> Result<()> {
             "no matching targets, try keydex grid"
         );
         let pointer = (!cli.dry_run).then(Pointer::connect).transpose()?;
-        match overlay::run(&desk, session, &cli, pending)? {
+        match overlay::run(&desk, session, &cli, &mut options, pending)? {
             None => return Ok(()),
             Some(Choice::Refresh { search, ocr: force }) => {
                 cli.search = search;
@@ -298,21 +280,4 @@ fn offscreen_hints_do_not_block_auto_fallback() {
     assert!(!any_visible(std::slice::from_ref(&t), screen));
     t.rect.x = -10;
     assert!(any_visible(&[t], screen));
-}
-
-#[test]
-fn split_han_glyphs_stay_searchable_after_opening_visual_hints() {
-    let word = |x, text: &str| crate::vim::Word {
-        rect: Rect {
-            x,
-            y: 4,
-            w: 12,
-            h: 16,
-        },
-        text: text.into(),
-    };
-    let items = ocr_targets(vec![word(0, "设"), word(13, "置"), word(60, "另")], false);
-    assert_eq!(items.len(), 2);
-    assert!(crate::search::matches(&items[0].text, "sz"));
-    assert_eq!(items[0].rect.w, 25);
 }

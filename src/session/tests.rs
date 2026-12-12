@@ -239,3 +239,228 @@ fn hint_search_keeps_labels_and_tabs_through_matches() {
     assert_eq!(session.on_key(Key::Escape), Outcome::Continue);
     assert_eq!(session.view().badges.len(), 3);
 }
+
+fn target(index: i32, text: &str) -> Target {
+    Target {
+        rect: Rect {
+            x: index % 32 * 20,
+            y: index / 32 * 20,
+            w: 14,
+            h: 12,
+        },
+        text: text.into(),
+        role: format!("role{index}"),
+    }
+}
+
+fn hints_session(targets: Vec<Target>, keys: &str, reverse: bool) -> Session {
+    let mut session = Session::new(
+        Mode::Hints,
+        800,
+        600,
+        targets.iter().map(|t| t.rect).collect(),
+        keys,
+        reverse,
+    )
+    .unwrap();
+    session.describe(targets);
+    session
+}
+
+#[test]
+fn search_ranks_all_targets_before_capping_the_view() {
+    for (keys, reverse, limit) in [(KEYS, false, 512), ("ab", true, 8)] {
+        let mut targets = (0..limit)
+            .map(|i| target(i, "Setting options"))
+            .collect::<Vec<_>>();
+        targets.push(target(limit, "Setting"));
+        targets.push(target(limit + 1, "设置"));
+        let mut session = hints_session(targets, keys, reverse);
+        let original = session.view().badges;
+        assert_eq!(original.len(), limit as usize);
+        session.start_search("setting".into());
+        let result = session.view();
+        assert_eq!(result.badges.len(), original.len());
+        assert_eq!(result.cursor, Some(target(limit, "").rect));
+        assert_eq!(session.description(&result.badges[0].label).0, "Setting");
+        assert_eq!(result.badges[1..], original[..original.len() - 1]);
+        let labels = result
+            .badges
+            .iter()
+            .map(|b| &b.label)
+            .collect::<std::collections::HashSet<_>>();
+        assert_eq!(labels.len(), original.len());
+        session.start_search("sz".into());
+        let picked = session.view().badges;
+        assert_eq!(picked.len(), 1);
+        assert_eq!(session.description(&picked[0].label).0, "设置");
+        assert_eq!(
+            session.on_key(Key::Enter),
+            Outcome::Select(target(limit + 1, "").rect.center())
+        );
+        session.on_key(Key::Escape);
+        assert_eq!(session.view().badges, original);
+        assert_eq!(session.description(&original[0].label).0, "Setting options");
+    }
+}
+
+#[test]
+fn same_point_aliases_choose_matching_name_and_restore_default() {
+    let blank = target(0, "");
+    let named = target(0, "设置");
+    let mut near = target(1, "Settings");
+    near.rect.x = 2;
+    let mut session = hints_session(vec![blank, named, near], KEYS, false);
+    assert_eq!(session.view().badges.len(), 1);
+    assert_eq!(session.description("A"), ("设置", "role0"));
+    session.start_search("settings".into());
+    assert_eq!(session.description("A"), ("Settings", "role1"));
+    assert_eq!(session.view().badges.len(), 1);
+    session.on_key(Key::Escape);
+    assert_eq!(session.description("A"), ("设置", "role0"));
+}
+
+#[test]
+fn ranked_search_prefers_exact_then_prefix_word_initial_and_substring() {
+    let mut session = hints_session(
+        ["Reszta", "设置", "Open sz tab", "SZOO", "SZ", "sz", "深圳"]
+            .into_iter()
+            .enumerate()
+            .map(|(i, text)| target(i as i32, text))
+            .collect(),
+        KEYS,
+        false,
+    );
+    session.start_search("sz".into());
+    let result = session.view();
+    let labels = result
+        .badges
+        .iter()
+        .map(|b| b.label.as_str())
+        .collect::<Vec<_>>();
+    assert_eq!(labels, ["G", "H", "F", "D", "S", "J", "A"]);
+    session.on_key(Key::Tab);
+    assert_eq!(
+        session.on_key(Key::Enter),
+        Outcome::Select(target(5, "").rect.center())
+    );
+    session.on_key(Key::Arrow('h'));
+    assert_eq!(
+        session.on_key(Key::Enter),
+        Outcome::Select(target(4, "").rect.center())
+    );
+    session.on_key(Key::Letter('o'));
+    assert_eq!(
+        session.on_key(Key::Enter),
+        Outcome::Select(target(3, "").rect.center())
+    );
+}
+
+#[test]
+fn configurable_grid_keys_set_dimensions_and_distinct_subgrids() {
+    let mut s = Session::new(Mode::Grid, 900, 450, vec![], KEYS, false).unwrap();
+    s.grid_keys = GridKeys {
+        row_keys: "Qw".into(),
+        column_keys: "ert".into(),
+        subgrid_keys: "qweasdzxc".into(),
+        recursive_keys: "zxcvbnmas".into(),
+    };
+    s.grid_keys.check().unwrap();
+    let view = s.view();
+    assert_eq!(view.badges.len(), 6);
+    assert_eq!(view.badges[5].label, "WT");
+    s.on_key(Key::Letter('w'));
+    assert_eq!(s.view().badges.len(), 3);
+    s.on_key(Key::Letter('t'));
+    assert_eq!(s.view().badges.len(), 9);
+    assert_eq!(s.view().badges[0].label, "Q");
+    assert!(s.view().status.contains("Q W E / A S D / Z X C"));
+    assert_eq!(
+        s.on_key(Key::Letter('q')),
+        Outcome::Select(Point { x: 650, y: 262 })
+    );
+    s.on_key(Key::Tab);
+    s.on_key(Key::Tab);
+    assert_eq!(s.view().badges[0].label, "Z");
+    assert!(s.view().status.contains("Z X C / V B N / M A S"));
+    s.on_key(Key::Letter('z'));
+    assert_eq!(
+        s.on_key(Key::Enter),
+        Outcome::Select(Point { x: 150, y: 75 })
+    );
+}
+
+#[test]
+fn grids_reject_duplicate_letters_and_invalid_layouts() {
+    for keys in ["q", "qq", "qAaz", "q1", "q文"] {
+        let grid = GridKeys {
+            column_keys: keys.into(),
+            ..GridKeys::default()
+        };
+        assert!(grid.check().is_err(), "{keys}");
+    }
+    for keys in ["qwertyui", "qwertyuipQ", "qwertyuqQ", "qwertyuioP"] {
+        let grid = GridKeys {
+            recursive_keys: keys.into(),
+            ..GridKeys::default()
+        };
+        assert!(grid.check().is_err(), "{keys}");
+    }
+}
+
+#[test]
+fn snap_uses_visible_results_and_resized_bounds() {
+    let mut s = hints_session(
+        (0..10)
+            .map(|i| target(i, if i == 9 { "设置" } else { "other" }))
+            .collect(),
+        "as",
+        false,
+    );
+    let p = target(9, "").rect.center();
+    assert_eq!(s.snap(p), Some(target(7, "").rect.center()));
+    s.start_search("sz".to_owned());
+    assert_eq!(s.snap(Point { x: 0, y: 0 }), Some(p));
+    s.resize(1600, 1200);
+    assert_eq!(
+        s.bounds(),
+        Rect {
+            x: 0,
+            y: 0,
+            w: 1600,
+            h: 1200
+        }
+    );
+    assert_eq!(
+        s.snap(p),
+        Some(Point {
+            x: p.x * 2,
+            y: p.y * 2
+        })
+    );
+    s.on_key(Key::Letter('x'));
+    assert_eq!(s.snap(p), None);
+}
+
+#[test]
+fn search_prefers_literal_exact_matches_and_retains_a_manual_selection() {
+    let mut s = hints_session(
+        ["A.B.", "AB", "Abacus", "Abandon"]
+            .into_iter()
+            .enumerate()
+            .map(|(i, t)| target(i as i32, t))
+            .collect(),
+        KEYS,
+        false,
+    );
+    s.start_search("ab".to_owned());
+    assert_eq!(s.view().cursor, Some(target(1, "").rect));
+    for _ in 0..3 {
+        s.on_key(Key::Tab);
+    }
+    assert_eq!(s.view().cursor, Some(target(3, "").rect));
+    s.on_key(Key::Letter('a'));
+    assert_eq!(s.view().cursor, Some(target(3, "").rect));
+    s.on_key(Key::Letter('c'));
+    assert_eq!(s.view().cursor, Some(target(2, "").rect));
+}

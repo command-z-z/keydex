@@ -61,7 +61,7 @@ pub fn commands(desktop: &Desktop, commands: Commands, preview: bool) -> Result<
                 println!("{}", action.label());
             }
         }
-        None => {}
+        None | Some(Effect::Finished) => {}
         _ => unreachable!("unexpected command action"),
     }
     Ok(())
@@ -116,67 +116,130 @@ fn parse_words(bytes: &[u8], screen: Rect) -> Result<Vec<Word>> {
 pub fn vim(desktop: &Desktop, cli: &Cli) -> Result<()> {
     let s = desktop.screen;
     let window = desktop.window()?;
-    let tool = if cli.targets.is_none() && !cli.dump {
-        // Capture before mapping the overlay, then keep Esc responsive while
-        // recognizing text on large displays.
-        Tool::Reading(
-            vision::Reading::start(&desktop.output, s.w, s.h, &cli.lang)?,
-            cli.edit,
-        )
-    } else {
-        let mut words = match &cli.targets {
-            Some(raw) => parse_words(&crate::read_targets(raw)?, s)?,
-            None => vision::words(&desktop.output, s.w, s.h, &cli.lang)?,
-        };
-        if cli.dump {
-            for word in &mut words {
-                word.rect.x += s.x;
-                word.rect.y += s.y;
+    let mut fixed = cli
+        .targets
+        .as_deref()
+        .map(|raw| parse_words(&crate::read_targets(raw)?, s))
+        .transpose()?;
+    if cli.dump {
+        let mut words = match fixed {
+            Some(words) => words,
+            None => {
+                vision::Capture::new(desktop, window, cli.capture_scope)?
+                    .read(cli)?
+                    .wait()?
+                    .words
             }
-            println!("{}", json!({"words":words,"output":desktop.output}));
+        };
+        for word in &mut words {
+            word.rect.x += s.x;
+            word.rect.y += s.y;
+        }
+        println!("{}", json!({"words":words,"output":desktop.output}));
+        return Ok(());
+    }
+    let check = || -> Result<()> {
+        ensure!(
+            Desktop::current()? == *desktop && desktop.window()? == window,
+            "active window or display changed, Vim cancelled"
+        );
+        Ok(())
+    };
+    let mut history: Option<Box<Vim>> = None;
+    loop {
+        let mut pointer = pointer(cli.dry_run)?;
+        let effect = if let Some(words) = fixed.take() {
+            tools::run(
+                desktop,
+                Tool::Vim(Box::new(Vim::new(words)?)),
+                pointer.as_mut(),
+            )?
+        } else {
+            if history.is_some() {
+                check()?;
+            }
+            let reading = vision::Capture::new(desktop, window, cli.capture_scope)?.read(cli)?;
+            tools::live_vim(desktop, reading, cli.edit, pointer.as_mut(), &mut history)?
+        };
+        let reread = matches!(effect, Some(Effect::Reread(_)));
+        match effect {
+            Some(Effect::Reread(dy)) if dy != 0 => {
+                if let Some(ptr) = pointer {
+                    check()?;
+                    let point = history
+                        .as_ref()
+                        .and_then(|v| v.view().cursor)
+                        .context("no text to scroll")?
+                        .center();
+                    if let Some(win) = window {
+                        ensure!(
+                            point.x >= win.rect.x
+                                && point.y >= win.rect.y
+                                && point.x.abs_diff(win.rect.x) < win.rect.w
+                                && point.y.abs_diff(win.rect.y) < win.rect.h,
+                            "scroll target outside the active window"
+                        );
+                    }
+                    ptr.perform(desktop, point, Action::MoveMouse)?;
+                    check()?;
+                    let mut wheel = Pointer::connect()?;
+                    if crate::config::style().smooth_scroll {
+                        wheel.scroll_smooth(0, dy)?;
+                    } else {
+                        wheel.scroll(0, dy)?;
+                    }
+                } else {
+                    println!("scroll 0 {dy}");
+                }
+            }
+            Some(Effect::Reread(_)) => {}
+            Some(Effect::Edit(edit)) => {
+                ensure!(cli.edit, "editing requires --edit");
+                if let Some(pointer) = pointer {
+                    edit.execute(
+                        desktop,
+                        window.context("no focused window to edit")?,
+                        pointer,
+                    )?;
+                } else {
+                    println!(
+                        "{}",
+                        json!({"edit":edit.change,"x":s.x+edit.at.x,"y":s.y+edit.at.y})
+                    );
+                }
+            }
+            Some(Effect::Copy(text)) => {
+                if cli.dry_run {
+                    println!("{text}");
+                } else {
+                    copy(&text)?;
+                }
+            }
+            Some(Effect::Select(point)) => {
+                if let Some(pointer) = pointer {
+                    ensure!(
+                        Desktop::current()? == *desktop && desktop.window()? == window,
+                        "active window or display changed, click cancelled"
+                    );
+                    pointer.perform(desktop, point, cli.action.unwrap_or(Action::LeftClick))?;
+                } else {
+                    println!("{} {}", point.x + s.x, point.y + s.y);
+                }
+            }
+            None => return Ok(()),
+            _ => unreachable!("unexpected Vim action"),
+        }
+        if !reread && !cli.repeat {
             return Ok(());
         }
-        Tool::Vim(Box::new(Vim::new(words)?.with_edit(cli.edit)))
-    };
-    let mut pointer = pointer(cli.dry_run)?;
-    match tools::run(desktop, tool, pointer.as_mut())? {
-        Some(Effect::Edit(edit)) => {
-            ensure!(cli.edit, "editing requires --edit");
-            if let Some(pointer) = pointer {
-                edit.execute(
-                    desktop,
-                    window.context("no focused window to edit")?,
-                    pointer,
-                )?;
-            } else {
-                println!(
-                    "{}",
-                    json!({"edit":edit.change,"x":s.x+edit.at.x,"y":s.y+edit.at.y})
-                );
-            }
-        }
-        Some(Effect::Copy(text)) => {
-            if cli.dry_run {
-                println!("{text}");
-            } else {
-                copy(&text)?;
-            }
-        }
-        Some(Effect::Select(point)) => {
-            if let Some(pointer) = pointer {
-                ensure!(
-                    Desktop::current()? == *desktop && desktop.window()? == window,
-                    "active window or display changed, click cancelled"
-                );
-                pointer.perform(desktop, point, cli.action.unwrap_or(Action::LeftClick))?;
-            } else {
-                println!("{} {}", point.x + s.x, point.y + s.y);
-            }
-        }
-        None => {}
-        _ => unreachable!("unexpected Vim action"),
+        // Let the compositor retire the overlay and the app present its
+        // changed text. Re-check focus before every subsequent capture.
+        std::thread::sleep(std::time::Duration::from_millis(if reread {
+            180
+        } else {
+            140
+        }));
     }
-    Ok(())
 }
 
 fn copy(text: &str) -> Result<()> {

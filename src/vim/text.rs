@@ -130,28 +130,30 @@ impl Text {
         }
         // Only fall back to phonetic matches when there is no literal match.
         for line in &self.lines {
-            let text = self.copy(line.clone());
+            let index = crate::search::Index::new(self.copy(line.clone()));
             let base = self.cells[line.start].byte;
-            let first = matches.len();
-            if crate::search::matches(&text, query) {
-                let mut at = 0;
-                for token in text.split_whitespace() {
-                    let pos = at + text[at..].find(token).unwrap();
-                    at = pos + token.len();
-                    if crate::search::matches(token, query) {
-                        let start = self.cells.partition_point(|c| c.byte < base + pos);
-                        let end = self.cells.partition_point(|c| c.byte < base + at);
-                        if start < end {
-                            matches.push(start..end);
-                        }
-                    }
-                }
-                if first == matches.len() {
-                    matches.push(line.clone());
-                }
+            let ranges = index.ranges(query);
+            if ranges.is_empty() {
+                continue;
+            }
+            // The phonetic index returns Unicode scalar offsets. Use UTF-8
+            // positions to map them back onto whole displayed graphemes.
+            let mut offsets: Vec<_> = index.text.char_indices().map(|(i, _)| base + i).collect();
+            offsets.push(base + index.text.len());
+            for found in ranges {
+                let start = self
+                    .cells
+                    .partition_point(|c| c.byte <= offsets[found.start])
+                    - 1;
+                let end = self.cells.partition_point(|c| c.byte < offsets[found.end]);
+                matches.push(start..end);
             }
         }
         matches
+    }
+
+    pub fn starts_with(&self, index: usize, c: char) -> bool {
+        self.content[self.cells[index].byte..].starts_with(c)
     }
 
     pub fn copy(&self, range: Range<usize>) -> String {

@@ -132,6 +132,19 @@ if (shutil.which("grim") and shutil.which("tesseract") and
     center = run("hints", "--strategy", "vision", "--search", "keyb", "--dry-run", keys=["Return"], delay=1.5)
     assert all(abs(actual-expected) < 30 for actual,expected in zip(map(int,center.split()),(512,384),strict=True)), center
     print("Vim and Hints OCR read and selected the center label.")
+if (shutil.which("grim") and shutil.which("tesseract") and shutil.which("fc-list")
+        and "chi_sim" in subprocess.check_output(["tesseract", "--list-langs"], text=True).splitlines()
+        and "Source Han Sans CN" in subprocess.check_output(["fc-list", ":lang=zh", "family"], text=True)):
+    label = window.get_child()
+    label.set_markup('<span font_desc="Source Han Sans CN 40">系统设置</span>')
+    start = time.monotonic()
+    pump(lambda: time.monotonic() - start > .2)
+    where = run("vim", "--lang", "chi_sim", "--capture-scope", "window", "--dry-run",
+                keys=["slash","s","z","Return","Return"], delay=1.3)
+    x, y = map(int, where.split())
+    # The third glyph is just right of center. The old search jumped to 系.
+    assert 512 < x < 570 and abs(y - 384) < 32, (x, y)
+    print("Real Chinese OCR and /sz moved to 设 in 系统设置.")
 assert run("scroll", "--dry-run", keys=["3", "j", "Escape"]) == "scroll 0 3"
 assert not wheel
 run("scroll", keys=[*'hjkldu', "Escape"])

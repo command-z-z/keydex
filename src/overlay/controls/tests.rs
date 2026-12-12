@@ -158,3 +158,98 @@ fn escape_leaves_search_before_closing_overlay() {
     assert_eq!(c.handle(Press(Escape)), Continue(()));
     assert_eq!(c.handle(Press(Escape)), Break(None));
 }
+
+#[test]
+fn fine_adjustment_waits_for_enter_and_moves_one_pixel() {
+    let mut c = hints(Action::LeftClick);
+    for key in [
+        Key::Symbol('.'),
+        Letter('a'),
+        Key::Arrow('l'),
+        Key::Arrow('k'),
+    ] {
+        assert_eq!(c.handle(Press(key)), Continue(()));
+    }
+    assert!(!c.idle());
+    assert_eq!(
+        c.handle(Press(Enter)),
+        Break(Some((Point { x: 111, y: 59 }, Action::LeftClick)))
+    );
+}
+
+#[test]
+fn arrows_adjust_bisect_center_without_auto_selecting() {
+    let mut c = hints(Action::MoveMouse);
+    for key in [Tab, Tab, Letter('h'), Key::Arrow('k')] {
+        assert_eq!(c.handle(Press(key)), Continue(()));
+    }
+    assert_eq!(
+        c.handle(Press(Enter)),
+        Break(Some((Point { x: 225, y: 224 }, Action::MoveMouse)))
+    );
+}
+
+#[test]
+fn fine_adjustment_bounds_and_escape_do_not_inject_a_click() {
+    let mut c = hints(Action::LeftClick);
+    for key in [Key::Symbol('.'), Letter('a')] {
+        assert_eq!(c.handle(Press(key)), Continue(()));
+    }
+    for _ in 0..140 {
+        assert_eq!(c.handle(Press(Key::Arrow('h'))), Continue(()));
+    }
+    assert_eq!(c.view().cursor.unwrap().center().x, 0);
+    assert_eq!(c.handle(Press(Escape)), Break(None));
+}
+
+#[test]
+fn snap_to_closest_hint_is_explicit() {
+    let mut c = hints(Action::LeftClick);
+    for key in [Key::Symbol('.'), Letter('a'), Key::Arrow('l'), Tab] {
+        assert_eq!(c.handle(Press(key)), Continue(()));
+    }
+    assert_eq!(
+        c.handle(Press(Enter)),
+        Break(Some((Point { x: 110, y: 60 }, Action::LeftClick)))
+    );
+}
+
+#[test]
+fn latched_modifier_click_can_be_toggled_off_before_selecting() {
+    for (sym, action) in [
+        (super::super::Keysym::F2, Action::CtrlClick),
+        (super::super::Keysym::F3, Action::ShiftClick),
+        (super::super::Keysym::F4, Action::AltClick),
+    ] {
+        let key = super::super::key_for(sym).expect("modifier shortcut");
+        for times in 1..=2 {
+            let mut c = hints(Action::LeftClick);
+            for _ in 0..times {
+                assert_eq!(c.handle(Press(key)), Continue(()));
+            }
+            assert_eq!(
+                c.handle(Press(Letter('a'))),
+                Break(Some((
+                    Point { x: 110, y: 60 },
+                    if times == 1 {
+                        action
+                    } else {
+                        Action::LeftClick
+                    }
+                )))
+            );
+        }
+    }
+}
+
+#[test]
+fn fine_adjustment_only_offers_snap_with_targets() {
+    let session = Session::new(Mode::Grid, 900, 450, vec![], "as", false).unwrap();
+    let mut c = Controls::new(session, Action::LeftClick, false);
+    assert!(c.view().status.contains(".: fine"));
+    assert_eq!(c.handle(Press(Key::Arrow('k'))), Continue(()));
+    assert!(!c.view().status.contains("snap"));
+    let mut c = hints(Action::MoveMouse);
+    assert_eq!(c.handle(Press(Key::Arrow('k'))), Continue(()));
+    assert!(c.view().status.contains("snap"));
+}

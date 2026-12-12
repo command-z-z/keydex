@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Run the shipped Lua hotkeys against the daemon in nested Hyprland.
-# Run after cargo build --locked. Requires labwc, Hyprland, wtype, python3 and dbus.
+# Run after cargo build --locked. Requires labwc, Hyprland, wtype, gtk4, python-gobject, grim, Tesseract eng and dbus.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 exe="$(realpath "${1:-target/debug/keydex}")"
@@ -13,6 +13,7 @@ export XDG_CURRENT_DESKTOP=labwc
 unset DISPLAY WAYLAND_DISPLAY WAYLAND_SOCKET SWAYSOCK HYPRLAND_INSTANCE_SIGNATURE AT_SPI_BUS_ADDRESS NO_AT_BRIDGE GTK_MODULES DBUS_SESSION_BUS_ADDRESS
 install -Dm755 "$exe" "$HOME/.local/bin/keydex"
 install -Dm600 examples/keydex.toml "$XDG_CONFIG_HOME/keydex/config.toml"
+sed -i 's/chi_sim+eng/eng/g' "$XDG_CONFIG_HOME/keydex/config.toml"
 cp examples/hyprland.lua "$runtime/binds.lua"
 # Do not autostart portals on the private test bus.
 sed 's|<standard_session_servicedirs />||' /usr/share/dbus-1/session.conf > "$runtime/bus.conf"
@@ -56,10 +57,24 @@ hyprctl -j monitors | python3 -c 'import json,sys; m=json.load(sys.stdin); print
 wtype -s 24000 &
 keyboard=$!
 trap 'kill "$keyboard" "$compositor" "$outer" "$firstKeyboard" 2>/dev/null || true' EXIT
+# Only render and interact with a known window on the private compositor.
+export GDK_BACKEND=wayland GTK_A11Y=none GSK_RENDERER=cairo GIO_USE_VFS=local
+python3 - <<'WINDOW' &
+import gi
+gi.require_version("Gtk", "4.0")
+from gi.repository import Gtk, GLib
+window = Gtk.Window(title="Keydex test")
+label = Gtk.Label()
+label.set_markup('<span font_desc="DejaVu Sans 40">keyboard</span>')
+window.set_child(label)
+window.present()
+GLib.MainLoop().run()
+WINDOW
+app=$!
 bin="$HOME/.local/bin/keydex"
 "$bin" daemon &
 daemon=$!
-trap 'kill "$daemon" "$keyboard" "$compositor" "$outer" "$firstKeyboard" 2>/dev/null || true' EXIT
+trap 'kill "$daemon" "$app" "$keyboard" "$compositor" "$outer" "$firstKeyboard" 2>/dev/null || true' EXIT
 python3 - "$bin" <<'PY'
 import json
 import subprocess
@@ -81,7 +96,13 @@ def until(check):
 until(lambda: status()["running"])
 assert "point_read" in status()["macros"]
 keys = [b for b in read("hyprctl", "-j", "binds") if b["description"].startswith("Keydex ")]
-assert len(keys) == 13 and len({(b["modmask"], b["key"]) for b in keys}) == 13, keys
+bindings = {(b["modmask"], b["key"].lower()) for b in keys}
+assert len(keys) == len(bindings) == 16, bindings
+assert {(64,"period"), (68,"slash"), (68,"v")} <= bindings, bindings
+until(lambda: read("hyprctl","-j","activewindow").get("title") == "Keydex test")
+time.sleep(.3)
+words = read(sys.argv[1],"vim","--capture-scope","window","--dump")["words"]
+assert "keyboard" in [w["text"].lower() for w in words], words
 for key, mode in [("i", "grid"), ("d", "grid"), ("b", "grid"), ("r", "mode")]:
     chord = ["-M", "logo", "-M", "shift", "-s", "80", "-k", key, "-s", "80", "-m", "shift", "-m", "logo"]
     subprocess.run(["wtype", *chord], check=True)
@@ -89,7 +110,18 @@ for key, mode in [("i", "grid"), ("d", "grid"), ("b", "grid"), ("r", "mode")]:
     until(lambda: "keydex" in json.dumps(read("hyprctl", "-j", "layers")))
     subprocess.run(["wtype", *(chord if key == "i" else ["-k", "Escape"])], check=True)
     until(lambda: status()["mode"] is None)
-print("Hyprland loaded 13 bindings. Grid, drag, box select and custom mode opened via shortcuts and exited with toggle or Esc.")
+for key, mode in [("period", "hints"), ("slash", "hints"), ("v", "vim")]:
+    ctrl = key != "period"
+    chord = ["-M", "logo", *(["-M","ctrl"] if ctrl else []), "-s", "80", "-k", key,
+             "-s", "80", *(["-m","ctrl"] if ctrl else []), "-m", "logo"]
+    subprocess.run(["wtype", *chord], check=True)
+    until(lambda: status()["mode"] == mode)
+    until(lambda: "keydex" in json.dumps(read("hyprctl", "-j", "layers")))
+    time.sleep(.6)
+    assert status()["mode"] == mode, status()
+    subprocess.run(["wtype", "-k", "Escape"], check=True)
+    until(lambda: status()["mode"] is None)
+print("Hyprland loaded 16 bindings. Window OCR, grid, drag, box select, read, precise hints, segmentation and live Vim passed.")
 PY
 "$bin" stop
 wait "$daemon"

@@ -6,12 +6,20 @@
 
 use std::{
     ffi::c_void,
+    ops::Range,
     ptr::{NonNull, null_mut},
 };
 
+use super::LineEdit;
 use anyhow::{Context, Result, ensure};
 
 type Ptr = *mut c_void;
+
+#[repr(C)]
+struct Selection {
+    start: i32,
+    end: i32,
+}
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -36,6 +44,11 @@ unsafe extern "C" {
     fn atspi_state_set_contains(states: Ptr, state: u32) -> i32;
     fn atspi_accessible_get_text_iface(obj: Ptr) -> Ptr;
     fn atspi_text_get_caret_offset(text: Ptr, error: *mut Ptr) -> i32;
+    fn atspi_text_get_character_count(text: Ptr, error: *mut Ptr) -> i32;
+    fn atspi_text_get_n_selections(text: Ptr, error: *mut Ptr) -> i32;
+    fn atspi_text_add_selection(text: Ptr, start: i32, end: i32, error: *mut Ptr) -> i32;
+    fn atspi_text_get_selection(text: Ptr, index: i32, error: *mut Ptr) -> *mut Selection;
+    fn atspi_range_get_type() -> usize;
     fn atspi_text_get_text(
         text: Ptr,
         start: i32,
@@ -49,6 +62,7 @@ unsafe extern "C" {
 #[link(name = "gobject-2.0")]
 unsafe extern "C" {
     fn g_object_unref(obj: Ptr);
+    fn g_boxed_free(kind: usize, obj: Ptr);
 }
 
 #[link(name = "glib-2.0")]
@@ -142,7 +156,13 @@ impl Node {
         NonNull::new(states).map(|p| States(Object(p)))
     }
 
-    pub fn matches_caret(&self, expected: &str, before: usize) -> bool {
+    pub fn prepare_edit(&self, check: super::EditCheck<'_>) -> bool {
+        let super::EditCheck {
+            text: expected,
+            before,
+            line,
+            replace_chars,
+        } = check;
         let Ok(length) = i32::try_from(expected.chars().count()) else {
             return false;
         };
@@ -164,13 +184,65 @@ impl Node {
             let Some(end) = start.checked_add(length) else {
                 return false;
             };
-            let ptr = atspi_text_get_text(text.0.as_ptr(), start, end, null_mut());
-            if ptr.is_null() {
+            let text = text.0.as_ptr();
+            if atspi_text_get_n_selections(text, null_mut()) != 0 {
                 return false;
             }
-            let matches = std::ffi::CStr::from_ptr(ptr).to_bytes() == expected.as_bytes();
-            g_free(ptr.cast());
-            matches
+            let read = |range: Range<i32>| {
+                let ptr = atspi_text_get_text(text, range.start, range.end, null_mut());
+                if ptr.is_null() {
+                    return None;
+                }
+                let value = std::ffi::CStr::from_ptr(ptr)
+                    .to_str()
+                    .ok()
+                    .map(str::to_owned);
+                g_free(ptr.cast());
+                value
+            };
+            if line.is_none() && replace_chars == 0 {
+                return read(start..end).as_deref() == Some(expected);
+            }
+            // Read one scalar on either side, bounded by the text control.
+            // Reject partial OCR lines, including wrapped and clipped rows.
+            let total = atspi_text_get_character_count(text, null_mut());
+            if end > total {
+                return false;
+            }
+            let context = if line.is_some() {
+                (start - 1).max(0)..end.saturating_add(1).min(total)
+            } else {
+                start..end
+            };
+            let Some(snapshot) = read(context.clone()) else {
+                return false;
+            };
+            let range = if let Some(op) = line {
+                let Some(line) = line_selection(start..end, total, &snapshot, expected, op) else {
+                    return false;
+                };
+                line
+            } else {
+                if snapshot != expected || replace_chars > (end - caret) as usize {
+                    return false;
+                }
+                caret..caret + replace_chars as i32
+            };
+            if atspi_text_add_selection(text, range.start, range.end, null_mut()) == 0
+                || atspi_text_get_n_selections(text, null_mut()) != 1
+            {
+                return false;
+            }
+            // Atspi-2.0.gir declares transfer-full for the boxed AtspiRange.
+            let selection = atspi_text_get_selection(text, 0, null_mut());
+            let Some(actual) = selection.as_ref() else {
+                return false;
+            };
+            let exact = actual.start == range.start && actual.end == range.end;
+            g_boxed_free(atspi_range_get_type(), selection.cast());
+            exact
+                && atspi_text_get_character_count(text, null_mut()) == total
+                && read(context).as_deref() == Some(&snapshot)
         }
     }
 
@@ -187,5 +259,77 @@ impl Node {
             g_free(ptr.cast());
             Some(value)
         }
+    }
+}
+
+/// The caller supplies at most one surrounding character on each side.
+/// Include a trailing newline only when that exact character was verified.
+fn line_selection(
+    range: Range<i32>,
+    total: i32,
+    context: &str,
+    expected: &str,
+    operation: LineEdit,
+) -> Option<Range<i32>> {
+    let mut line = context;
+    if range.start > 0 {
+        line = line.strip_prefix('\n')?;
+    }
+    let mut end = range.end;
+    if end < total {
+        line = line.strip_suffix('\n')?;
+        if matches!(operation, LineEdit::Delete) {
+            end += 1;
+        }
+    }
+    (!expected.is_empty() && !expected.contains(['\r', '\n']) && line == expected)
+        .then_some(range.start..end)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn substitute_verifies_but_keeps_the_next_line_break() {
+        assert_eq!(
+            line_selection(3..8, 11, "\nhello\n", "hello", LineEdit::Substitute),
+            Some(3..8)
+        );
+    }
+    #[test]
+    fn deletion_requires_both_logical_line_boundaries() {
+        assert_eq!(
+            line_selection(0..5, 5, "hello", "hello", LineEdit::Delete),
+            Some(0..5)
+        );
+        assert_eq!(
+            line_selection(0..5, 10, "hello ", "hello", LineEdit::Delete),
+            None
+        );
+        assert_eq!(
+            line_selection(3..8, 8, " hello", "hello", LineEdit::Delete),
+            None
+        );
+        assert_eq!(
+            line_selection(3..8, 11, "\nhello\n", "hello", LineEdit::Delete),
+            Some(3..9)
+        );
+        assert_eq!(
+            line_selection(3..8, 11, "\nother\n", "hello", LineEdit::Delete),
+            None
+        );
+        assert_eq!(
+            line_selection(3..8, 11, "\nhello", "hello", LineEdit::Delete),
+            None
+        );
+        assert_eq!(
+            line_selection(0..5, 10, "hello\n", "hello", LineEdit::Delete),
+            Some(0..6)
+        );
+        assert_eq!(
+            line_selection(0..2, 2, "中文", "中文", LineEdit::Delete),
+            Some(0..2)
+        );
     }
 }

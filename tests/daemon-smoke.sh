@@ -48,7 +48,12 @@ with tempfile.TemporaryDirectory() as base:
     sock = root / "keydex" / "daemon.sock"
     marker = root / "worker"
     helper("hyprctl", '''import sys
-print('[{"name":"TEST-1","x":0,"y":0,"width":1200,"height":800,"focused":true,"transform":0,"scale":1}]' if sys.argv[-1] == "monitors" else '{}')
+import json
+print(json.dumps({
+    "monitors": [{"name":"TEST-1","x":-1200,"y":0,"width":1200,"height":800,"focused":True,"transform":0,"scale":1}],
+    "activewindow": {"pid":17, "address":"0xacf1", "class":"test.app", "at":[-900,45], "size":[600,380], "title":"secret-title"},
+    "cursorpos": {"x":-123,"y":567},
+}[sys.argv[-1]]))
 ''')
     helper("grim", '''import os, time
 from pathlib import Path
@@ -64,13 +69,20 @@ time.sleep(12)
         assert not running()
         assert json.loads(run("query", "monitors"))["monitors"][0]["name"] == "TEST-1"
         assert len(json.loads(run("toggle", "grid", "--dump"))["hints"]) == 81
+        assert json.loads(run("query","app")) == {"app_id":"test.app"}
+        assert json.loads(run("query","cursor")) == {"x":-123,"y":567}
+        run("query","window","--dry-run",ok=False)
         daemon = spawn("daemon")
         until(sock.is_socket)
         assert running() and sock.stat().st_mode & 0o077 == 0
+        assert json.loads(run("query","cursor")) == {"x":-123,"y":567}
+        assert json.loads(run("query","app")) == {"app_id":"test.app"}
+        assert json.loads(run("query","window")) == {"window":{"pid":17, "x":-900,"y":45,"width":600,"height":380}}
         run("daemon", ok=False)
         run("run", "stop", ok=False)
         run("run", "macro", "loop", ok=False)
         run("watch", "extra", ok=False)
+        filtered = spawn("watch", "--event", "failed", "--mode", "mode")
         watcher = spawn("watch")
         assert json.loads(watcher.stdout.readline())["event"] == "status"
         with socket.socket(socket.AF_UNIX) as raw:
@@ -93,7 +105,17 @@ time.sleep(12)
         until(marker.exists)
         assert json.loads(run("status"))["mode"] == "hints"
         run("run", "grid", "--dump", ok=False)
-        run("toggle")
+        # A noninteractive query must not seize or end the interactive slot.
+        pid = marker.read_text()
+        assert json.loads(run("query", "monitors"))["monitors"][0]["name"] == "TEST-1"
+        assert json.loads(run("status"))["mode"] == "hints"
+        assert Path(f"/proc/{pid}/exe").exists()
+        # Switching options within the same mode replaces the old worker.
+        changed = ("hints", "--strategy", "contour", "--repeat", "--dry-run")
+        assert json.loads(run("toggle", *changed))["mode"] == "hints"
+        until(lambda: marker.read_text() != pid)
+        until(lambda: not Path(f"/proc/{pid}/exe").exists())
+        assert json.loads(run("toggle", *changed))["mode"] is None
         assert json.loads(run("status"))["mode"] is None
         until(lambda: not Path(f"/proc/{marker.read_text()}/exe").exists())
         marker.unlink()
@@ -102,10 +124,34 @@ time.sleep(12)
         run("cancel")
         assert active.wait(timeout=3) != 0
         until(lambda: not Path(f"/proc/{marker.read_text()}/exe").exists())
+        # A slow query must not prevent starting or cancelling another mode.
+        marker.unlink()
+        probe = spawn("query", "hints", "--strategy", "contour")
+        until(marker.exists)
+        probe_pid = marker.read_text()
+        assert json.loads(run("status"))["mode"] is None
+        assert json.loads(run("toggle", "hints", "--strategy", "contour", "--dry-run"))["mode"] == "hints"
+        until(lambda: marker.read_text() != probe_pid)
+        run("cancel")
+        assert probe.poll() is None
+        probe.terminate()
+        probe.wait(timeout=2)
+        until(lambda: not Path(f"/proc/{probe_pid}/exe").exists())
+        # Failed hotkeys have no CLI waiting for stderr. Keep diagnostics but
+        # never leak user config, OCR results, clipboard contents or arguments.
+        run("toggle", "mode", "private-secret-name")
+        until(lambda: json.loads(run("status"))["mode"] is None)
+        failure = json.loads(run("status"))["last_error"]
+        assert "custom mode" in failure and "private-secret-name" not in failure, failure
         run("stop")
         assert daemon.wait(timeout=3) == 0
         records = [json.loads(line) for line in watcher.communicate(timeout=3)[0].splitlines()]
         assert any(r.get("error") and r.get("mode") == "hints" and r["event"] == "failed" for r in records)
+        assert any(r.get("error") == failure for r in records)
+        assert "private-secret-name" not in str(records)
+        assert "secret-title" not in str(records)
+        filtered_events = [json.loads(line) for line in filtered.communicate(timeout=3)[0].splitlines()]
+        assert len(filtered_events)==1 and filtered_events[0]["error"]==failure, filtered_events
         events = [r["event"] for r in records]
         assert {"started", "finished", "failed", "cancelled", "reloaded", "stopped"} <= set(events), events
         assert not sock.exists() and not running()
@@ -138,10 +184,73 @@ time.sleep(12)
         assert daemon.wait(timeout=3) == 0
         assert not sock.exists()
         until(lambda: not Path(f"/proc/{marker.read_text()}/exe").exists())
+        # Hooks run as static argv outside the request loop, and retain the
+        # configuration of the in-flight job after a successful reload.
+        hooks_log = root / "hooklog"
+        helper("record-hook", r'''import json, os, subprocess, sys, time
+from pathlib import Path
+assert "KEYDEX_WORKER" not in os.environ
+assert "PRIVATE_ENV" not in os.environ
+entry = [*sys.argv[1:], os.environ["KEYDEX_EVENT"], os.environ["KEYDEX_MODE"], os.environ["KEYDEX_RESULT"]]
+with (Path.home() / "hooklog").open("a") as out:
+    print(json.dumps(entry),file=out)
+if entry[0] == "recursive":
+    cmd = subprocess.run([str(Path.home() / "keydex-bin"), "reload"],capture_output=True)
+    (Path.home() / "recursion").write_text(str(cmd.returncode))
+if entry[0] == "slow":
+    (Path.home() / "slowpid").write_text(str(os.getpid()))
+    time.sleep(15)
+''')
+        (root/"keydex-bin").symlink_to(sys.argv[1])
+        env["PRIVATE_ENV"] = "private-env-text"
+        def hooks(label):
+            return "[hooks]\n" + "".join(f'{event} = ["record-hook", "{label}", "a b", "$HOME"]\n' for event in
+                ("on_mode_enter", "on_mode_exit", "on_failure", "on_config_reload"))
+        def logged():
+            return [json.loads(line) for line in hooks_log.read_text().splitlines()] if hooks_log.exists() else []
+        config.write_text(hooks("old"))
+        run("config","check")
+        daemon = spawn("daemon")
+        until(running)
+        run("query","monitors")
+        run("run","grid","--dump")
+        run("run","mode","secret-mode-name","--dry-run",ok=False)
+        assert not logged()
+        marker.unlink()
+        run("toggle","hints","--strategy","contour")
+        until(marker.exists)
+        config.write_text(hooks("new"))
+        run("reload")
+        run("cancel")
+        run("run","mode","secret-mode-name",ok=False)
+        until(lambda: len(logged()) >= 6)
+        entries = logged()
+        assert [(x[0],x[3],x[4]) for x in entries] == [
+            ("old","on_mode_enter","hints"),
+            ("new","on_config_reload",""),
+            ("old","on_mode_exit","hints"),
+            ("new","on_mode_enter","mode"),
+            ("new","on_mode_exit","mode"),
+            ("new","on_failure","mode"),
+        ], entries
+        assert all(x[1:3]==["a b","$HOME"] for x in entries)
+        assert "secret-mode-name" not in str(entries) and "private-env-text" not in str(entries)
+        config.write_text(hooks("recursive"))
+        run("reload")
+        until(lambda: (root / "recursion").is_file())
+        assert int((root / "recursion").read_text()) != 0
+        config.write_text(hooks("slow"))
+        run("reload")
+        until(lambda: (root / "slowpid").is_file())
+        t0 = time.monotonic()
+        assert running() and time.monotonic() - t0 < 1
+        until(lambda: not Path(f"/proc/{(root/'slowpid').read_text()}/exe").exists())
+        run("stop")
+        assert daemon.wait(timeout=3) == 0
         sock.write_text("keep")
         run("daemon", ok=False)
         assert sock.read_text() == "keep"
-        print("Daemon startup, IPC, macros, reload, watch, child cleanup and restart passed.")
+        print("Daemon startup, mode switching, concurrent queries, safe error reporting, macros, reload, watch, cleanup and restart passed.")
     finally:
         for proc in processes:
             if proc.poll() is None:

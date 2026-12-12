@@ -1,5 +1,5 @@
-//! Session-local movement registers. Never record typed text, clicks or edits.
-use super::Vim;
+//! Session-local registers. Motion recordings never include typed text, clicks or edits.
+use super::{Outcome, Vim};
 use std::collections::BTreeMap;
 
 #[derive(Clone, Copy)]
@@ -11,6 +11,7 @@ pub(super) struct Motion {
 
 #[derive(Default)]
 pub(super) struct Registers {
+    pub text: BTreeMap<char, String>,
     pub recording: Option<char>,
     pub last: Option<Motion>,
     sequences: BTreeMap<char, Vec<Motion>>,
@@ -56,5 +57,56 @@ impl Vim {
                 }
             }
         }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct CharacterFind {
+    pub command: char,
+    pub target: char,
+}
+
+impl Vim {
+    pub(super) fn find_character(
+        &mut self,
+        find: CharacterFind,
+        count: usize,
+        yank: bool,
+        repeating: bool,
+        reverse: bool,
+    ) -> Outcome {
+        let backwards = find.command.is_uppercase() ^ reverse;
+        let till = matches!(find.command, 't' | 'T');
+        let line = &self.text.lines[self.text.line(self.cursor)];
+        let from = self.cursor;
+        // Repeating t/T must skip the adjacent glyph that just stopped us.
+        let skip = usize::from(till && repeating);
+        let matches = |i: &usize| self.text.starts_with(*i, find.target);
+        let hit = if backwards {
+            (line.start..from.saturating_sub(skip))
+                .rev()
+                .filter(matches)
+                .nth(count - 1)
+        } else {
+            (from + 1 + skip..line.end).filter(matches).nth(count - 1)
+        };
+        let Some(hit) = hit else {
+            self.notice = Some("Character not found on this line");
+            return Outcome::Continue;
+        };
+        self.cursor = if backwards {
+            hit + usize::from(till)
+        } else {
+            hit - usize::from(till)
+        };
+        self.goal_x = None;
+        if yank {
+            let end = if backwards { from } else { self.cursor + 1 };
+            let start = self.cursor.min(from);
+            if start < end {
+                return Outcome::Copy(self.text.copy(start..end));
+            }
+        }
+        Outcome::Continue
     }
 }

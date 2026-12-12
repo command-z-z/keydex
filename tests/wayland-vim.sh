@@ -18,7 +18,7 @@ mkdir -p "$runtime/data/dbus-1/services"
 ln -s /usr/share/dbus-1/services/org.a11y.Bus.service "$runtime/data/dbus-1/services/"
 sed "s|<standard_session_servicedirs />|<servicedir>$runtime/data/dbus-1/services</servicedir>|" \
     /usr/share/dbus-1/session.conf > "$runtime/bus.conf"
-timeout 30s dbus-run-session --config-file="$runtime/bus.conf" -- bash -seu -- "$exe" <<'ISOLATED'
+timeout 45s dbus-run-session --config-file="$runtime/bus.conf" -- bash -seu -- "$exe" <<'ISOLATED'
 sway -c "$XDG_RUNTIME_DIR/sway.conf" 2>"$XDG_RUNTIME_DIR/sway.log" &
 compositor=$!
 trap 'kill "$compositor" 2>/dev/null || true' EXIT
@@ -35,7 +35,7 @@ export AT_SPI_BUS_ADDRESS="$(gdbus call --session --dest org.a11y.Bus --object-p
 /usr/lib/at-spi2-registryd &
 registry=$!
 # Headless Sway has no physical keyboard. Keep one present for the whole run.
-wtype -s 25000 &
+wtype -s 40000 &
 keyboard=$!
 trap 'kill "$keyboard" "$registry" "$compositor" 2>/dev/null || true' EXIT
 python3 - "$1" <<'PY'
@@ -55,7 +55,12 @@ from gi.repository import Gdk, Gtk, GLib
 ocr = Path(os.environ["XDG_RUNTIME_DIR"]) / "tesseract"
 ocr.write_text("""#!/bin/sh
 cat >/dev/null
-printf '%s\\n' "$TEST_TSV"
+if [ -n "$TEST_FILE" ]; then
+    cat "$TEST_FILE"
+    echo ready >> "$TEST_FILE.count"
+else
+    printf '%s\\n' "$TEST_TSV"
+fi
 """)
 ocr.chmod(0o755)
 
@@ -67,6 +72,11 @@ box.append(static)
 focus = Gtk.Button(label="Focus other widget")
 box.append(focus)
 entry = Gtk.Entry()
+# OCR estimates glyph locations from the width of a word. Keep this test
+# deterministic regardless of the desktop's proportional UI font.
+css = Gtk.CssProvider()
+css.load_from_string("entry { font-family: monospace; font-size: 18px; }")
+Gtk.StyleContext.add_provider_for_display(window.get_display(), css, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
 entry.set_text("hello")
 box.append(entry)
 activated = []
@@ -90,7 +100,7 @@ def pause(seconds):
     end = time.monotonic() + seconds
     pump(lambda: time.monotonic() > end)
 
-def run(keys, preview=False, editable=True, static_target=False, stale=False):
+def test_env(static_target=False, stale=False):
     text = entry.get_first_child()
     _, bounds = text.compute_bounds(window)
     left = text.compute_cursor_extents(0)[0]
@@ -101,11 +111,16 @@ def run(keys, preview=False, editable=True, static_target=False, stale=False):
     if static_target:
         word = dict(x=500, y=2, width=30, height=10, text="static")
     if stale:
-        word["text"] = "hxxxx"  # Same length and leading letter as hello.
+        word["text"] = "hxxxx" if stale is True else stale
     env = os.environ.copy()
+    env.pop("TEST_FILE", None)
     env["PATH"] = f'{ocr.parent}:{env["PATH"]}'
     env["TEST_TSV"] = ("level\tpage_num\theader\n5\t1\t1\t1\t1\t1\t"
         + "{x}\t{y}\t{width}\t{height}\t98\t{text}".format(**word))
+    return env
+
+def run(keys, preview=False, editable=True, static_target=False, stale=False):
+    env=test_env(static_target,stale)
     cmd=[sys.argv[1],"vim"]
     if editable:
         cmd.append("--edit")
@@ -160,8 +175,92 @@ run(["p"])
 assert entry.get_text()=="btak",entry.get_text()
 run(["d","d"])
 assert entry.get_text()=="",entry.get_text()
+entry.set_text("hello world")
+pause(.05)
+for stale in ["hello other","hello"]:
+    run(["d","d"], stale=stale)
+    assert entry.get_text()=="hello world"
+run(["y","x","Escape"])
+assert entry.get_text()=="hello world"
+run(["d","d"])
+assert entry.get_text()==""
+# Literal replacement operates on the verified logical line. A matching
+# prefix must never allow replacement of a changed or clipped suffix.
+entry.set_text("cat cat")
+pause(.08)
+sub=["colon","s","slash","c","a","t","slash","d","o","g","slash"]
+run([*sub,"g","Return"],stale="cat dog")
+run([*sub,"g","Return"],stale="cat")
+run([*sub,"g","d","d","Return","Escape","Escape"])
+assert entry.get_text()=="cat cat"
+run([*sub,"Return"])
+assert entry.get_text()=="dog cat",entry.get_text()
+entry.set_text("cat cat")
+pause(.08)
+run([*sub,"g","Return"])
+assert entry.get_text()=="dog dog",entry.get_text()
+# Named registers stay in the session. Pasting from one leaves the system
+# clipboard alone even when it contains unrelated data.
+entry.set_text("hello")
+pause(.08)
+run(["quotedbl","a","y","i","w","quotedbl","a","p"])
+assert entry.get_text()=="hhelloello", entry.get_text()
+assert subprocess.check_output(["wl-paste","--no-newline","--type","text"])==b"t"
+# A second change must use the new word, pointer location and caret. A
+# repeat with deliberately stale OCR must stop without changing another byte.
+for stale in (False, True):
+    entry.set_text("aaaa")
+    pause(.1)
+    env=test_env()
+    sample=ocr.parent / ("stale.tsv" if stale else "fresh.tsv")
+    counter=Path(str(sample)+".count")
+    sample.write_text(env["TEST_TSV"])
+    env["TEST_FILE"]=str(sample)
+
+    def wait_capture(n):
+        pump(lambda: proc.poll() is not None or
+             (counter.exists() and len(counter.read_text().splitlines()) >= n))
+        assert proc.poll() is None, proc.stderr.read()
+        pause(.15)
+
+    def send(*keys):
+        subprocess.run(["wtype",*[arg for k in keys for arg in ("-k",k)]],check=True)
+
+    with subprocess.Popen([sys.argv[1],"vim","--edit","--repeat"], env=env,
+                          stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) as proc:
+        try:
+            wait_capture(1)
+            send("quotedbl","b","y","i","w","F5")
+            wait_capture(2)
+            send("r","b")
+            pump(lambda: entry.get_text()=="baaa" or proc.poll() is not None)
+            assert entry.get_text()=="baaa"
+            if not stale:
+                sample.write_text(test_env()["TEST_TSV"])
+            wait_capture(3)
+            send("l","period")
+            if stale:
+                pump(lambda: proc.poll() is not None)
+                assert proc.returncode and "match" in proc.stderr.read()
+                assert entry.get_text()=="baaa"
+            else:
+                pump(lambda: entry.get_text()=="bbaa" or proc.poll() is not None)
+                assert entry.get_text()=="bbaa",entry.get_text()
+                sample.write_text(test_env()["TEST_TSV"])
+                wait_capture(4)
+                send("quotedbl","b","p")
+                pump(lambda: entry.get_text()=="bbaaaaaa" or proc.poll() is not None)
+                assert entry.get_text()=="bbaaaaaa",entry.get_text()
+                sample.write_text(test_env()["TEST_TSV"])
+                wait_capture(5)
+                send("Escape")
+                pump(lambda: proc.poll() is not None)
+                assert proc.returncode==0,proc.stderr.read()
+        finally:
+            if proc.poll() is None: proc.kill()
+assert subprocess.check_output(["wl-paste","--no-newline","--type","text"])==b"t"
 assert not activated
 assert modifiers and not any(modifiers), modifiers
-print("Vim: search, stale/noneditable refusal, GTK ciw/r/i/x/undo/redo/p/dd, no leaked modifiers or Return")
+print("Vim: search, stale/noneditable refusal, GTK ciw/r/i/x/undo/redo/p/dd/:s/:s-g, named registers, refresh, safe repeat, no leaked modifiers or Return")
 PY
 ISOLATED

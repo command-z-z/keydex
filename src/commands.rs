@@ -9,6 +9,7 @@ use std::{collections::BTreeMap, fs::File, io::Read, os::unix::fs::MetadataExt, 
 pub enum Outcome {
     Continue,
     Cancel,
+    Finish,
     Scroll { dx: i32, dy: i32 },
     Launch(Vec<String>),
     Click(Action),
@@ -138,7 +139,7 @@ impl Commands {
     pub fn status(&self) -> String {
         if let Some((name, keys)) = &self.custom {
             let labels: String = keys.keys().copied().collect();
-            return format!("{name}    Keys: {labels}    Esc: exit");
+            return format!("{name}    Keys: {labels}    Enter: done   Esc: cancel");
         }
         let count = if self.count > 0 {
             self.count.to_string()
@@ -146,12 +147,15 @@ impl Commands {
             String::new()
         };
         let pending = if self.pending_g { "g" } else { "" };
-        format!("SCROLL {count}{pending}    hjkl: wheel   d/u: page   gg/G: jump   Esc: exit")
+        format!(
+            "SCROLL {count}{pending}    hjkl: wheel   d/u: page   gg/G: jump   Enter: done   Esc: cancel"
+        )
     }
 
     pub fn handle(&mut self, key: Key, shift: bool) -> Outcome {
         let ch = match key {
             Key::Escape => return Outcome::Cancel,
+            Key::Enter => return Outcome::Finish,
             Key::Letter(c) if shift => c.to_ascii_uppercase(),
             Key::Letter(c) => c,
             Key::Digit(n @ 0..=9) => char::from(b'0' + n),
