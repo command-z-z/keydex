@@ -1,0 +1,41 @@
+# 鼠标动作与拖动
+
+启动导航时用 `--action` 指定动作。例如，`keydex hints --action ctrl_click` 会给应用发送 Ctrl + 左键。标签出现后直接输入字母即可。若在普通选码时按住 Ctrl，Keydex 则会执行中键单击。
+
+| 动作 | 参数值 |
+| --- | --- |
+| 左键、右键、中键单击 | `left_click`、`right_click`、`middle_click` |
+| 左键双击、三击 | `double_click`、`triple_click` |
+| Ctrl、Shift、Alt 加左键 | `ctrl_click`、`shift_click`、`alt_click` |
+| 移动指针 | `move_mouse` |
+| 按住左键、右键、中键拖动 | `drag`、`drag_right`、`drag_middle` |
+| 从一个角拖到对角以框选 | `box_select` |
+
+## 从起点拖到终点
+
+尝试用 `keydex grid --action drag --dry-run` 练习选点。预览只输出坐标。准备操作时去掉 `--dry-run`。
+
+1. 状态栏显示 `START` 时选起点。在网格中输入行、列字母，再选小格或按 Enter 确定大格中心。
+2. 状态栏显示 `END` 时选终点。起点会保留标记。此时鼠标仍未按下，可以按 Esc 取消。
+3. 确认终点后，指针移动到起点，按住指定按钮，滑到终点后松开。框选使用左键拖动，应用需要支持鼠标框选。
+
+拖动也可使用 `hints`、`recursive_grid` 和 `bisect`。例如运行 `keydex hints --action drag` 后，如果两个目标分别标为 `A` 和 `S`，依次输入 `a`、`s` 即可将第一个拖到第二个。
+
+## 移动速度和兼容性
+
+`--smooth-ms` 接受 0 到 2000 毫秒。默认值 0 表示单点定位直接跳到目标，拖动用 180 毫秒。设为正数可调整时长，例如 `keydex grid --action box_select --smooth-ms 350`。
+
+在 Hyprland 上，单点平滑移动从 `hyprctl -j cursorpos` 返回的位置开始。Sway 上或无法读取起点时，单点定位会直接移动到目标。拖动有明确的起止坐标，两种桌面都支持平滑拖动。
+
+组合点击需要合成器提供 `zwp_virtual_keyboard_manager_v1`。Keydex 在同一 Wayland 连接上设置临时修饰键，发送点击，再释放修饰键。桌面快捷键或应用设置可能改变组合点击的效果。
+
+## 平滑滚动
+
+滚动模式默认使用普通滚轮。若想让内容逐渐移动，可在 `~/.config/keydex/config.toml` 里加入以下配置。
+
+```toml
+[scroll]
+smooth = true
+```
+
+下次运行 `keydex scroll` 生效。每次滚动分八步发送，在约 56 毫秒内加速再减速。两种方式发送的总位移相同，应用对连续滚动和普通滚轮的换算可能不同。若某个应用不响应连续滚动，可改为 `smooth = false`。

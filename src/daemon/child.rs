@@ -1,0 +1,76 @@
+//! One process group per step. Cancelling an overlay must also stop OCR and
+//! screenshot helpers that could still be working on its behalf.
+use super::{MAX_OUTPUT, Reply, Step};
+use anyhow::{Result, ensure};
+use rustix::{
+    fs::{MemfdFlags, memfd_create},
+    process::{Pid, Signal, kill_process_group},
+};
+use std::{
+    fs::File,
+    io::{Read, Seek},
+    os::unix::process::CommandExt,
+    process::{Child, Command, Stdio},
+};
+
+pub(super) struct Worker {
+    child: Child,
+    stdout: File,
+    stderr: File,
+}
+
+impl Worker {
+    pub(super) fn start(step: &Step, in_macro: bool) -> Result<Self> {
+        // Anonymous output avoids a full pipe stalling the worker, and lets
+        // the service reply even if a launched application inherited stderr.
+        let stdout = File::from(memfd_create("keydex-out", MemfdFlags::CLOEXEC)?);
+        let stderr = File::from(memfd_create("keydex-err", MemfdFlags::CLOEXEC)?);
+        // Keep the same CLI and config schema across an atomic executable upgrade.
+        let mut command = Command::new("/proc/self/exe");
+        if in_macro {
+            command.env("KEYDEX_MACRO_STEP", "1");
+        }
+        let child = command
+            .args(step)
+            .env("KEYDEX_WORKER", "1")
+            .process_group(0)
+            .stdin(Stdio::null())
+            .stdout(stdout.try_clone()?)
+            .stderr(stderr.try_clone()?)
+            .spawn()?;
+        Ok(Self {
+            child,
+            stdout,
+            stderr,
+        })
+    }
+
+    pub(super) fn finish(&mut self) -> Result<Option<(Reply, bool)>> {
+        let Some(status) = self.child.try_wait()? else {
+            return Ok(None);
+        };
+        fn read(file: &mut File) -> Result<String> {
+            file.rewind()?;
+            let mut bytes = Vec::new();
+            file.take(MAX_OUTPUT as u64 + 1).read_to_end(&mut bytes)?;
+            ensure!(bytes.len() <= MAX_OUTPUT, "mode output exceeded 8 MiB");
+            Ok(String::from_utf8_lossy(&bytes).into_owned())
+        }
+        Ok(Some((
+            Reply::Output {
+                stdout: read(&mut self.stdout)?,
+                stderr: read(&mut self.stderr)?,
+            },
+            status.success(),
+        )))
+    }
+}
+
+impl Drop for Worker {
+    fn drop(&mut self) {
+        if matches!(self.child.try_wait(), Ok(None)) {
+            let _ = kill_process_group(Pid::from_child(&self.child), Signal::KILL);
+            let _ = self.child.wait();
+        }
+    }
+}

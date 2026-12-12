@@ -1,0 +1,15 @@
+-- Add these lines once. Service use is optional, toggle also works standalone.
+local keydex = os.getenv("HOME") .. "/.local/bin/keydex"
+hl.bind("SUPER + I", hl.dsp.exec_cmd(keydex .. " toggle hints"), { description = "Keydex hints" })
+hl.bind("SUPER + SHIFT + I", hl.dsp.exec_cmd(keydex .. " toggle grid"), { description = "Keydex grid" })
+hl.bind("SUPER + CTRL + I", hl.dsp.exec_cmd(keydex .. " toggle bisect"), { description = "Keydex bisect" })
+hl.bind("SUPER + ALT + I", hl.dsp.exec_cmd(keydex .. " toggle recursive_grid"), { description = "Keydex recursive grid" })
+hl.bind("SUPER + O", hl.dsp.exec_cmd(keydex .. " toggle scroll"), { description = "Keydex scroll" })
+hl.bind("SUPER + SHIFT + V", hl.dsp.exec_cmd(keydex .. " toggle vim"), { description = "Keydex vim" })
+hl.bind("SUPER + P", hl.dsp.exec_cmd(keydex .. " toggle monitor"), { description = "Keydex monitor" })
+hl.bind("SUPER + SHIFT + R", hl.dsp.exec_cmd(keydex .. " toggle mode read"), { description = "Keydex read" })
+hl.bind("SUPER + slash", hl.dsp.exec_cmd(keydex .. " toggle hints --search"), { description = "Keydex search" })
+hl.bind("SUPER + SHIFT + S", hl.dsp.exec_cmd(keydex .. " toggle hints --repeat"), { description = "Keydex repeat" })
+hl.bind("SUPER + SHIFT + D", hl.dsp.exec_cmd(keydex .. " toggle grid --action drag"), { description = "Keydex drag" })
+hl.bind("SUPER + SHIFT + B", hl.dsp.exec_cmd(keydex .. " toggle grid --action box_select"), { description = "Keydex box select" })
+hl.bind("SUPER + ALT + V", hl.dsp.exec_cmd(keydex .. " toggle vim --edit"), { description = "Keydex vim edit" })

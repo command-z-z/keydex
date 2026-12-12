@@ -1,0 +1,55 @@
+# 将本文件复制到 ~/.config/keydex/config.toml，运行 keydex mode read
+# 每个键使用一个英文字母或数字。大写字母表示按住 Shift。
+[modes.read]
+j = "scroll_down"
+k = "scroll_up"
+h = "scroll_left"
+l = "scroll_right"
+d = "page_down"
+u = "page_up"
+g = "top"
+G = "bottom"
+f = "left_click"
+r = "right_click"
+m = "middle_click"
+c = "ctrl_click"
+s = "shift_click"
+a = "alt_click"
+t = "triple_click"
+F = "double_click"
+
+# 数组首项是程序名，后面每项是一个独立参数。按键后退出模式并启动程序。
+# z = ["kitty", "--title", "Keydex terminal"]
+
+[hints]
+alphabet = "asdfghjkl"
+strategy = "auto"
+lang = "chi_sim+eng"
+repeat = false
+refresh_ms = 0
+
+[vim]
+language = "chi_sim+eng"
+
+[theme]
+font_family = "monospace"
+font_size = 16
+background = "#ffdb52"
+foreground = "#080f1c"
+accent = "#73f7db"
+
+[pointer]
+smooth_ms = 0
+
+[scroll]
+smooth = false
+
+# 每一步都要手动选取，按 Esc 可取消尚未执行的步骤。
+[macros]
+point_read = [["grid", "--action", "move_mouse"], ["scroll"]]
+
+# 可按 Hyprland 窗口 class 或 Sway app_id 覆盖上述设置。
+# [apps."kitty".hints]
+# strategy = "vision"
+# [apps."kitty".theme]
+# font_size = 20

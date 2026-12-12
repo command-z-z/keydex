@@ -1,0 +1,17 @@
+[Unit]
+Description=Keydex Wayland keyboard navigation service
+PartOf=graphical-session.target
+After=graphical-session-pre.target
+
+[Service]
+Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin
+Type=exec
+ExecStart=%h/.local/bin/keydex daemon
+ExecReload=%h/.local/bin/keydex reload
+Restart=on-failure
+RestartSec=2
+TimeoutStopSec=5
+UMask=0077
+
+[Install]
+WantedBy=graphical-session.target

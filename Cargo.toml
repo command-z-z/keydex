@@ -1,0 +1,23 @@
+[package]
+name = "keydex"
+version = "1.0.0"
+edition = "2024"
+description = "Keyboard navigation, text selection and desktop automation on Linux Wayland"
+publish = false
+
+[dependencies]
+anyhow = "1"
+cairo-rs = { version = "0.22", default-features = false }
+clap = { version = "4.5", features = ["derive"] }
+rustix = { version = "1", features = ["time", "process", "event", "fs", "net"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+signal-hook = { version = "0.4", default-features = false }
+smithay-client-toolkit = { version = "0.21", default-features = false, features = ["xkbcommon"] }
+toml = { version = "1", default-features = false, features = ["parse", "serde", "std"] }
+unicode-segmentation = "1"
+wayland-client = "0.31"
+wayland-protocols-misc = { version = "0.3", features = ["client"] }
+xkbcommon = "0.8"
+pinyin = { version = "0.11", default-features = false, features = ["plain"] }
+wayland-protocols-wlr = { version = "0.3", features = ["client"] }
