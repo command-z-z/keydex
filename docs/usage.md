@@ -1,6 +1,6 @@
 # Keydex 操作与命令参考
 
-[安装与快捷键](../README.md) · [鼠标](pointer.md) · [Vim](vim.md) · [常驻服务](daemon.md)
+[安装与快捷键](../README.zh-CN.md) · [鼠标](pointer.md) · [Vim](vim.md) · [常驻服务](daemon.md)
 
 ## 定位与鼠标动作
 

@@ -11,7 +11,7 @@ unset WAYLAND_DISPLAY DISPLAY HYPRLAND_INSTANCE_SIGNATURE SWAYSOCK
 tar -xzf "$archive" -C "$tmp"
 cd "$tmp/keydex-$version"
 sha256sum --quiet -c SHA256SUMS
-for file in LICENSE LICENSE-NERU THIRD-PARTY-NOTICES README.md README.en.md; do test -s "$file"; done
+for file in LICENSE LICENSE-NERU THIRD-PARTY-NOTICES README.md README.zh-CN.md; do test -s "$file"; done
 ./install.sh
 bin="$HOME/.local/bin/keydex"
 [[ "$("$bin" --version)" == "keydex $version" ]]

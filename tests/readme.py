@@ -15,8 +15,13 @@ for chord, args in re.findall(
     bindings[key] = f"keydex {args}"
 
 assert len(bindings) == 16
-for path in [root / "README.md", root / "README.en.md"]:
+for filename, section, alternate in [
+    ("README.md", "Shortcuts", "[简体中文](README.zh-CN.md)"),
+    ("README.zh-CN.md", "快捷键", "[English](README.md)"),
+]:
+    path = root / filename
     text = path.read_text()
+    assert f"## {section}\n" in text and alternate in text, filename
     rows = re.findall(
         r"^\| `(Super\+[^`]+)` \| [^|]+ \| `(keydex [^`]+)` \|$", text, re.M
     )

@@ -1,6 +1,6 @@
 # Keydex 2.0.0-rc.1 移植与验证
 
-Keydex 以 [Neru 7e4ad347a](https://github.com/y3owk1n/neru/tree/7e4ad347a92d4d03b67461b8969f0da54a19c4ec) 的 Linux 桌面导航为起点。上游版权与 MIT 许可保留在 [LICENSE-NERU](../LICENSE-NERU)。使用方法见 [README](../README.md)，版本变化见[更新记录](../CHANGELOG.md)。
+Keydex 以 [Neru 7e4ad347a](https://github.com/y3owk1n/neru/tree/7e4ad347a92d4d03b67461b8969f0da54a19c4ec) 的 Linux 桌面导航为起点。上游版权与 MIT 许可保留在 [LICENSE-NERU](../LICENSE-NERU)。使用方法见 [中文使用指南](../README.zh-CN.md)，版本变化见[更新记录](../CHANGELOG.md)。
 
 ## 实现范围
 
